@@ -21,6 +21,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const REMY: &str = "FEATURE_MODE_REMY";
 const TASK_INIT_VERSION: u32 = 1;
+// A long Task turn is delivered in several HTTP subscription segments (~4–5 min
+// each): Google closes a segment with phase=RESUMABLE and expects the client to
+// reconnect with the same resumeToken. A 2-resume cap aborted legitimate long
+// turns after ~13 min; keep resuming while Google says the task is alive.
+const TASK_MAX_RESUMES: u32 = 64;
+const TASK_MAX_TURN_DURATION: Duration = Duration::from_secs(4 * 60 * 60);
 pub const DEFAULT_VERIFIED_URL: &str = "https://example.com/dev/mcp";
 
 pub fn task_mode(model: &str) -> Option<&'static str> {
@@ -413,6 +419,10 @@ fn thought_text(response: &Value) -> String {
         .join("\n\n")
 }
 
+fn resume_budget_exhausted(resumes: u32, elapsed: Duration) -> bool {
+    resumes >= TASK_MAX_RESUMES || elapsed >= TASK_MAX_TURN_DURATION
+}
+
 fn resume_input(g: &Value, client_turn: &Value) -> Result<Value, BridgeError> {
     if g["phase"] != "RESUMABLE"
         || !g["error"].is_null()
@@ -439,6 +449,7 @@ struct TaskVisible {
     tool_seen: Arc<AtomicBool>,
     text_started: bool,
     resume: Arc<Mutex<Option<String>>>,
+    observed: Option<Arc<Mutex<Option<Cursor>>>>,
 }
 
 impl TaskVisible {
@@ -457,6 +468,25 @@ impl TaskVisible {
         if self.request.is_null() {
             self.chat = g["conversationId"].clone();
             self.request = g["requestId"].clone();
+        }
+        if let Some(obs) = &self.observed {
+            if let Some(cid) = g["conversationId"]
+                .as_str()
+                .filter(|s| s.starts_with("c_"))
+            {
+                let fp = g["conversationContinuationIdentifiers"]["fpHistoryVersion"].clone();
+                let fp = if fp.is_null() {
+                    Value::String("response_committed".into())
+                } else {
+                    fp
+                };
+                if let Ok(mut slot) = obs.lock() {
+                    *slot = Some(Cursor {
+                        conversation_id: cid.to_owned(),
+                        fp_history_version: fp,
+                    });
+                }
+            }
         }
         if let Some(token) = g["resumeToken"].as_str().filter(|s| !s.is_empty()) {
             if let Ok(mut slot) = self.resume.lock() {
@@ -656,6 +686,7 @@ pub async fn run_task(
     turn: &TaskTurn,
     tx: Option<UnboundedSender<StreamItem>>,
     cancel: Arc<AtomicBool>,
+    observed: Option<Arc<Mutex<Option<Cursor>>>>,
 ) -> Result<TaskReply, BridgeError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(BridgeError::Cancelled);
@@ -704,6 +735,7 @@ pub async fn run_task(
         tool_seen: tool_seen.clone(),
         text_started: false,
         resume: resume_shared.clone(),
+        observed: observed.clone(),
     };
     let done = Arc::new(AtomicBool::new(false));
     let stop_giveup = Arc::new(tokio::sync::Notify::new());
@@ -762,6 +794,7 @@ pub async fn run_task(
             _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
         };
         let mut resumes = 0u32;
+        let started = Instant::now();
         let _ = count;
         check_generation(&e)?;
         loop {
@@ -781,10 +814,23 @@ pub async fn run_task(
                     "Task stream changed conversation or request".into(),
                 ));
             }
-            if g["phase"] != "RESUMABLE" || resumes >= 2 {
+            if g["phase"] != "RESUMABLE" {
+                break;
+            }
+            if resume_budget_exhausted(resumes, started.elapsed()) {
+                tracing::warn!(
+                    resumes,
+                    elapsed_secs = started.elapsed().as_secs(),
+                    "Task still RESUMABLE after resume budget"
+                );
                 break;
             }
             let resume = resume_input(g, &client_turn)?;
+            tracing::info!(
+                resume = resumes + 1,
+                conversation_id = %g["conversationId"],
+                "Task segment RESUMABLE; continuing"
+            );
             state.chat = g["conversationId"].clone();
             state.request = g["requestId"].clone();
             let (more, next, next_state) = tokio::select! {
@@ -916,6 +962,22 @@ pub fn binding_from_reply(
     }
 }
 
+/// Binding for a newly started Task conversation whose first turn failed after
+/// Gemini had already created the chat. Persisting the cursor keeps the next Pi
+/// message in that same chat instead of opening a duplicate conversation.
+pub fn provisional_binding(mode: &str, cursor: Cursor, account: Option<&str>) -> Binding {
+    Binding {
+        conversation_id: cursor.conversation_id,
+        fp_history_version: cursor.fp_history_version,
+        init: TASK_INIT_VERSION,
+        mode: mode.to_owned(),
+        actual: String::new(),
+        effort: String::new(),
+        account: account.map(str::to_owned),
+        updated_at: crate::account::now_unix(),
+    }
+}
+
 pub fn init_version() -> u32 {
     TASK_INIT_VERSION
 }
@@ -953,7 +1015,10 @@ fn classify_final_snapshot(
     if complete_ok || aborted {
         Ok(aborted)
     } else {
-        Err(BridgeError::Upstream(
+        // The account itself answered; an empty/incomplete Task turn is not an
+        // account-health event and must not park the only usable account in a
+        // 120s transient cooldown.
+        Err(BridgeError::ModelFailed(
             "incomplete, empty or non-Task reply".into(),
         ))
     }
@@ -1074,6 +1139,7 @@ mod tests {
             tool_seen: Arc::new(AtomicBool::new(false)),
             text_started: false,
             resume: Arc::new(Mutex::new(None)),
+            observed: None,
         };
         let g = json!({"conversationId":"c_test","requestId":"r_test","phase":"STREAMING","turn":{"response":{
             "modelResponses":[{"thoughts":{"thoughtSteps":[{"thoughtBody":"Plan\n\n"}]},"textResponse":{"text":"Hi"}}]
@@ -1083,5 +1149,90 @@ mod tests {
         assert_eq!(state.sent, "Hi");
         state.emit(&g);
         assert_eq!(state.sent, "Hi");
+    }
+
+    #[test]
+    fn resume_budget_allows_multi_segment_long_turns() {
+        assert!(!resume_budget_exhausted(2, Duration::from_secs(13 * 60)));
+        assert!(!resume_budget_exhausted(10, Duration::from_secs(60 * 60)));
+        assert!(!resume_budget_exhausted(
+            TASK_MAX_RESUMES - 1,
+            Duration::from_secs(60)
+        ));
+        assert!(resume_budget_exhausted(
+            TASK_MAX_RESUMES,
+            Duration::from_secs(60)
+        ));
+        assert!(resume_budget_exhausted(0, TASK_MAX_TURN_DURATION));
+    }
+
+    #[test]
+    fn accepted_snapshot_records_provisional_cursor() {
+        let observed = Arc::new(Mutex::new(None));
+        let mut state = TaskVisible {
+            chat: Value::Null,
+            request: Value::Null,
+            sent: String::new(),
+            thought: String::new(),
+            tx: None,
+            tool_seen: Arc::new(AtomicBool::new(false)),
+            text_started: false,
+            resume: Arc::new(Mutex::new(None)),
+            observed: Some(observed.clone()),
+        };
+        let g = json!({
+            "conversationId": "c_long_task",
+            "requestId": "r_1",
+            "phase": "RESUMABLE",
+            "conversationContinuationIdentifiers": {"fpHistoryVersion": "v2"},
+            "turn": {"response": {"modelResponses": []}}
+        });
+        state.emit(&g);
+        let cursor = observed.lock().unwrap().clone().expect("observed cursor");
+        assert_eq!(cursor.conversation_id, "c_long_task");
+        assert_eq!(cursor.fp_history_version, json!("v2"));
+    }
+
+    #[test]
+    fn provisional_binding_keeps_new_chat_after_failed_turn() {
+        let cursor = Cursor {
+            conversation_id: "c_failed".into(),
+            fp_history_version: json!("response_committed"),
+        };
+        let b = provisional_binding("neon", cursor, Some("user@example.com"));
+        assert_eq!(b.conversation_id, "c_failed");
+        assert_eq!(b.fp_history_version, json!("response_committed"));
+        assert_eq!(b.init, init_version());
+        assert_eq!(b.mode, "neon");
+        assert_eq!(b.account.as_deref(), Some("user@example.com"));
+        assert!(b.updated_at > 0);
+    }
+
+    #[test]
+    fn incomplete_task_reply_does_not_cool_down_account() {
+        let non_remy = json!({
+            "phase": "COMPLETED",
+            "turn": {
+                "request": {"userSelectedFeatureMode": REMY},
+                "response": {
+                    "finalResponse": true,
+                    "responseAborted": false,
+                    "responseFailed": false,
+                    "featureModeInResponse": {"featureModeUsedInResponse": "FEATURE_MODE_CLASSIC"},
+                    "modelResponses": [{"textResponse": {"text": "hi"}}]
+                }
+            }
+        });
+        let err = classify_final_snapshot(
+            &non_remy,
+            &non_remy["turn"],
+            &non_remy["turn"]["response"],
+            "hi",
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BridgeError::ModelFailed(_)), "got: {err:?}");
+        assert_eq!(crate::openai::cooldown_for(&err, 0), 0);
     }
 }
