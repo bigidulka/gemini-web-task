@@ -8,6 +8,7 @@ BIN_DIR="$HOME/.local/bin"
 
 mkdir -p "$UNIT_DIR" "$BIN_DIR"
 for unit in gemini-unified-bridge.service gemini-task-probe.service; do
+  rm -f "$UNIT_DIR/$unit"
   sed "s|@@REPO@@|$REPO|g" "$REPO/deploy/systemd/$unit" > "$UNIT_DIR/$unit"
   chmod 644 "$UNIT_DIR/$unit"
   echo "installed $UNIT_DIR/$unit"
