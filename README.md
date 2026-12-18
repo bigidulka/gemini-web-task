@@ -68,12 +68,12 @@ Dev gateway работает **на хостовой сети** (видит `127
    - Длинный ход, разбитый Google на сегменты `RESUMABLE`, мост продолжает автоматически (до 64
      продолжений / 4 часов) без повтора промпта. Если новый чат упал уже после получения
      `conversationId`, provisional-привязка сохраняется, и следующая реплика остаётся в том же чате.
-3. **Детали по требованию.** Модель сама вызывает `read`/`bash`/… через MCP Dev; шлюз исполняет
-   их на хосте с переданным `cwd`. Путь `pi-task` (extension `bridge/examples/pi-task.ts` + `task_probe`)
-   собирает правила аналогично на своей стороне (включая `contextFiles` и фильтр T3-политики).
-
-Отдельно: содержимое обычного блока `<tools>` Pi в Web Task **не** пересылается (мост оставляет
-только MCP Dev-инструменты); см. тест `system_prompt_extracts_project_context_and_cwd` в `task.rs`.
+3. **Вызовы Pi.** В потоковом режиме мост регистрирует схемы разрешённых инструментов
+   текущего запроса на срок жизни хода. Gemini Task вызывает `pi_tools` и `pi_call` через
+   Dev MCP. Исходный процесс Pi выполняет вызов и возвращает результат в тот же Task.
+   Обычный блок `<tools>` не копируется в промпт. Установка требует Python `jsonschema`
+   с `referencing`. Подробности и привязка маршрутов описаны в
+   [руководстве Task](bridge/docs/gemini-task.md).
 
 ---
 
@@ -185,7 +185,7 @@ systemctl --user status gemini-task-probe.service
    ```bash
    python3 mcp/dev_gateway.py approve <pairing-fingerprint>
    ```
-   и обновите страницу. После подтверждения `dev_gateway.py` сохранит `grant.json` (только хеши).
+   и обновите страницу. После подтверждения `dev_gateway.py` сохранит отдельный файл разрешения (только хеши).
 3. В карточке приложения `@Gemini Task Dev` выдайте инструментам разрешение «Разрешать всегда»
    (Dev-инструменты: `list, read, grep, write, edit, bash, skill_list, skill_read, job_start,
    job_status, job_log, job_stop, agent_start`).
@@ -262,6 +262,8 @@ curl -sS http://127.0.0.1:8082/v1/models
 cd mcp
 python3 -B tests/test_dev_jobs.py
 python3 -B tests/test_dev_mcp.py
+python3 -B tests/test_dev_pi.py
+python3 -B tests/test_dev_t3.py
 python3 -B tests/test_dev_gateway.py
 python3 -B tests/test_pi_init.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_mcp_e2e.py   # legacy synthetic server.py

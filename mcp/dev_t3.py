@@ -22,11 +22,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import dev_events
+import dev_pi
 
 STATE_PATH = Path.home() / ".local/state/gemini-task-mcp/t3-state.json"
 CONTROL_SOCKET = Path.home() / ".local/state/gemini-task-mcp/bridge-control.sock"
 T3_HTTP_TIMEOUT = 75
-TURN_RE = re.compile(r"[ac][0-9a-f]{31}")
+TURN_RE = re.compile(r"[ac][p0-9a-f][0-9a-f]{30}")
 PROTOCOL = "2025-06-18"
 MAX_STATE_ENTRIES = 400
 STATE_TTL_SECS = 7 * 86400
@@ -763,7 +764,7 @@ class _ControlServer:
                     raise ValueError("peer not authorized")
                 conn.settimeout(3)
                 data = bytearray()
-                while len(data) < 65536 and b"\n" not in data:
+                while len(data) < 2**21 and b"\n" not in data:
                     chunk = conn.recv(4096)
                     if not chunk:
                         break
@@ -775,6 +776,8 @@ class _ControlServer:
                     raise ValueError("invalid control message")
                 action = msg.get("action")
                 turn = msg.get("turn_id")
+                if action == "pi":
+                    return dev_pi.serve(turn, msg["tools"], conn)
                 if action == "register":
                     register_context(turn, msg)
                 elif action == "unregister":

@@ -84,6 +84,8 @@ def test_dev_mcp():
                     "delegate_task",
                     "task_status",
                     "task_wait",
+                    "pi_tools",
+                    "pi_call",
                 }
                 rpc(
                     "tools/call",

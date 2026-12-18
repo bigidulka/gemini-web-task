@@ -24,6 +24,7 @@ import dev_events
 import dev_jobs
 import dev_skills
 import dev_t3
+import dev_pi
 from probe import ProbeHandler
 
 MAX_OUTPUT = 64 * 1024
@@ -43,11 +44,12 @@ PAGE = {
 STRING = {"type": "string"}
 
 
-def tool(name, description, required=(), **optional):
+def tool(tool_name, description, required=(), **optional):
     return {
-        "name": name,
+        "name": tool_name,
         "annotations": {
-            "readOnlyHint": name in {"list", "read", "grep", "skill_list", "skill_read"}
+            "readOnlyHint": tool_name
+            in {"pi_tools", "list", "read", "grep", "skill_list", "skill_read"}
         },
         "description": description,
         "inputSchema": {
@@ -99,7 +101,22 @@ TOOLS = [
     ),
     *dev_jobs.TOOLS,
     *dev_t3.TOOLS,
+    tool(
+        "pi_tools",
+        "List live Pi tool names. Specify name for its exact parameter schema.",
+        ("turn_id",),
+        name=STRING,
+        offset={"type": "integer", "minimum": 0},
+    ),
+    tool(
+        "pi_call",
+        "Run one allowed tool via the originating Pi session. Use arguments as a JSON object following pi_tools. Use a unique request_id per operation and reuse it for retries.",
+        ("turn_id", "name", "request_id", "arguments"),
+        arguments={"type": "object", "additionalProperties": True},
+    ),
 ]
+for entry in TOOLS[-2:]:
+    entry["inputSchema"]["properties"].pop("cwd")
 for definition in TOOLS:
     definition["inputSchema"]["properties"]["turn_id"] = {
         "type": "string",
@@ -240,6 +257,10 @@ def call_tool(name: str, arguments: dict, *, cwd: Path) -> dict:
                 raise ValueError(f"Invalid {key}")
         if (turn_id := arguments.get("turn_id")) and dev_events.cancelled(turn_id):
             return ProbeHandler._tool_result("Cancelled", True)
+        if name in {"pi_tools", "pi_call"}:
+            return ProbeHandler._tool_result(dev_pi.call(name, arguments), False)
+        if dev_pi.restrict_direct(turn_id, name):
+            raise ValueError("Use pi_tools and pi_call for this Pi turn")
         root = (cwd / Path(arguments.get("cwd", ".")).expanduser()).resolve(strict=True)
         if not root.is_dir():
             raise ValueError("cwd is not a directory")

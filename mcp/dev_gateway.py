@@ -1,4 +1,4 @@
-"""One locally paired OAuth client for the dedicated Gemini Task Dev endpoint."""
+"""Independently paired OAuth clients for the dedicated Gemini Task Dev endpoint."""
 
 import base64
 import hashlib
@@ -73,16 +73,22 @@ class Gateway(probe.ProbeHandler):
         )
         if kind.lower() != "bearer" or not token:
             return False
-        state = self.grant()
-        return state.get("expires", 0) > time.time() and hmac.compare_digest(
-            state["access"], digest(token)
-        )
+        return self.grant_for("access", token, "expires") is not None
 
-    def grant(self):
-        try:
-            return json.loads((self.server.directory / "grant.json").read_text())
-        except FileNotFoundError:
-            return {}
+    def grant_for(self, field, token, deadline):
+        hashed = digest(token)
+        for path in self.server.directory.glob("grant*.json"):
+            if not re.fullmatch(r"grant(?:-[a-f0-9]{32})?\.json", path.name):
+                continue
+            try:
+                state = json.loads(path.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if state.get(deadline, 0) > time.time() and hmac.compare_digest(
+                state[field], hashed
+            ):
+                return path
+        return None
 
     def authorize(self, query):
         p = params(query)
@@ -170,17 +176,16 @@ class Gateway(probe.ProbeHandler):
                 ):
                     raise ValueError
                 self.server.pending = None
+                path = self.server.directory / ("grant-" + secrets.token_hex(16) + ".json")
             elif p.get("grant_type") == "refresh_token":
-                old = self.grant()
-                if old.get("until", 0) <= time.time() or not hmac.compare_digest(
-                    old["refresh"], digest(p.get("refresh_token", ""))
-                ):
+                path = self.grant_for("refresh", p.get("refresh_token", ""), "until")
+                if path is None:
                     raise ValueError
             else:
                 raise ValueError
             access, refresh = secrets.token_urlsafe(40), secrets.token_urlsafe(48)
             write_private(
-                self.server.directory / "grant.json",
+                path,
                 {
                     "access": digest(access),
                     "expires": time.time() + ACCESS_TTL,
@@ -327,8 +332,8 @@ if __name__ == "__main__":
     ):
         write_private(CONF / "approve", sys.argv[2])
     elif sys.argv[1:] == ["revoke"]:
-        for name in ("approve", "grant.json"):
-            (CONF / name).unlink(missing_ok=True)
+        for path in [CONF / "approve", CONF / "grant.json", *CONF.glob("grant-????????????????????????????????.json")]:
+            path.unlink(missing_ok=True)
     elif sys.argv[1:] == ["serve"]:
         if not probe.MARKER_PATH.is_file():
             probe.write_marker(secrets.token_hex(16))

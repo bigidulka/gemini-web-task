@@ -1,3 +1,5 @@
+mod pi;
+use crate::web::task::profile::{Profile, Session as TaskSession};
 use crate::protocol::{
     Backend, BridgeError, Effort, FunctionDecl, Message, Part, Reply, Request, ResponseFormat,
     ToolCall, ToolChoice, ToolResult,
@@ -36,6 +38,7 @@ pub struct ServeOptions {
 
 /// One of the two upstream clients, chosen per process by `--backend`.
 enum Client {
+    Profile(Profile),
     Studio(StudioClient),
     Web(crate::web::WebClient),
 }
@@ -43,6 +46,7 @@ enum Client {
 impl Client {
     async fn resolve_model(&self, model: &str) -> Result<(String, Option<Effort>), BridgeError> {
         match self {
+            Client::Profile(_) => Err(BridgeError::ModelNotFound(model.into())),
             Client::Studio(s) => {
                 let (base, effort, _m) = s.resolve_model(model).await?;
                 Ok((base, effort))
@@ -56,6 +60,7 @@ impl Client {
 
     async fn generate(&self, req: &Request) -> Result<Reply, BridgeError> {
         match self {
+            Client::Profile(_) => Err(BridgeError::ModelNotFound(req.model.clone())),
             Client::Studio(s) => s.generate(req).await,
             Client::Web(w) => w.generate(req).await,
         }
@@ -64,7 +69,7 @@ impl Client {
     async fn fetch_quota(&self, sig_cache: &SignatureCache) -> Result<AccountQuota, BridgeError> {
         match self {
             Client::Web(w) => w.fetch_quota(sig_cache).await,
-            Client::Studio(_) => Err(BridgeError::Unavailable(
+            Client::Profile(_) | Client::Studio(_) => Err(BridgeError::Unavailable(
                 "quota inspection is only supported on the gemini-web backend".into(),
             )),
         }
@@ -81,6 +86,7 @@ impl Client {
                     .map(model_object)
                     .collect()
             }
+            Client::Profile(_) => vec![],
             Client::Web(w) => w.model_objects(only).await,
         }
     }
@@ -95,6 +101,7 @@ impl Client {
                 drop(catalog);
                 crate::studio::models::fallback_model(base).map(|m| model_object(&m))
             }
+            Client::Profile(_) => None,
             Client::Web(w) => {
                 let (wm, _) = w.resolve_model(base).await.ok()?;
                 w.model_objects(std::slice::from_ref(&wm.name))
@@ -147,6 +154,7 @@ const AFFINITY_CAP: usize = 512;
 
 /// One Google account: its lazily bootstrapped client plus health state.
 struct Slot {
+    route: std::sync::OnceLock<Profile>,
     email: String,
     client: tokio::sync::RwLock<Option<Arc<Client>>>,
     booting: tokio::sync::Mutex<()>,
@@ -170,6 +178,7 @@ impl Slot {
     fn new(email: String) -> Self {
         Self {
             email,
+            route: Default::default(),
             client: tokio::sync::RwLock::new(None),
             booting: tokio::sync::Mutex::new(()),
             inflight: AtomicUsize::new(0),
@@ -526,14 +535,19 @@ impl Pool {
         if let Some(client) = slot.client.read().await.clone() {
             return Ok(client);
         }
-        let built = match self.backend {
+        let built = if let Some(p) = slot.route.get() {
+            p.catalog().await.and_then(|catalog| {
+                crate::web::task::app_mention(&catalog,&crate::web::task::verified_url())?;
+                Ok(Client::Profile(p.clone()))
+            })
+        } else {match self.backend {
             Backend::Web => crate::web::WebClient::bootstrap(&self.profile, Some(&slot.email))
                 .await
                 .map(Client::Web),
             Backend::Studio => StudioClient::bootstrap(&self.profile, Some(&slot.email))
                 .await
                 .map(Client::Studio),
-        };
+        }};
         match built {
             Ok(client) => {
                 let client = Arc::new(client);
@@ -589,6 +603,9 @@ impl Pool {
         model_key: Option<&str>,
     ) -> Result<Lease, BridgeError> {
         let mut exclude = exclude.to_vec();
+        if model_key.and_then(crate::web::task::task_mode).is_none(){
+            exclude.extend(self.slots.iter().enumerate().filter(|(_,slot)|slot.route.get().is_some()).map(|(i,_)|i));
+        }
         let mut first_error: Option<BridgeError> = None;
         loop {
             let pick = self.pick(fp, &exclude, model_key);
@@ -808,6 +825,7 @@ impl Pool {
             let cooldown_secs = (slot.cooldown_until.load(Ordering::Relaxed) - now).max(0);
             accounts.push(json!({
                 "account": crate::account::masked(&slot.email),
+                "task_profile": slot.route.get().is_some(),
                 "ready": slot.client.read().await.is_some(),
                 "usable": slot.usable(now),
                 "cooldown_secs": cooldown_secs,
@@ -874,6 +892,7 @@ impl Pool {
                 .collect();
             accounts.push(json!({
                 "email": crate::account::masked(&slot.email),
+                "task_profile": slot.route.get().is_some(),
                 "ready": slot.client.read().await.is_some(),
                 "inflight": slot.inflight.load(Ordering::Relaxed),
                 "cooldown_secs": (slot.cooldown_until.load(Ordering::Relaxed) - now).max(0),
@@ -990,6 +1009,15 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<()> {
         );
     }
     let pool = Pool::new(options.backend, options.chrome_profile.clone(), accounts);
+    if let Some(path)=std::env::var_os("GEMINI_TASK_PROFILES"){
+        let routes:Vec<Profile>=serde_json::from_slice(&std::fs::read(path)?)?;
+        for route in routes {
+            let Some(slot)=pool.slots.iter().find(|s| crate::web::task::prompt_fingerprint(&s.email)==route.account) else {
+                anyhow::bail!("Task route has no matching account");
+            };
+            if slot.route.set(route).is_err(){anyhow::bail!("Duplicate Task route")}
+        }
+    }
     info!("account pool: {}", pool.labels().join(", "));
     // Warm one account so `/v1/models` answers at once. A dead account is not
     // fatal: it is reported on `/health` and retried, the others keep serving.
@@ -1303,7 +1331,7 @@ struct ChatTool {
     function: ChatFunction,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct ChatFunction {
     name: String,
     #[serde(default)]
@@ -1956,11 +1984,7 @@ async fn task_chat_completions(
         .map(crate::protocol::Message::text)
         .unwrap_or_default();
     let prompt = last_user.trim();
-    if prompt.is_empty() {
-        return error_response(&BridgeError::InvalidRequest(
-            "Gemini Task requires a non-empty user message".into(),
-        ));
-    }
+
     let listen_ip = state.listen_ip;
     let listen_port = state.listen_port;
     let t3_source = tokio::task::spawn_blocking(move || {
@@ -1980,17 +2004,41 @@ async fn task_chat_completions(
         &first_user,
     );
     let binding_key = crate::web::task::binding_key_for(&key, t3_thread_id.as_deref());
+    if let Some(response) = pi::resume(&binding_key, &body) {
+        return response;
+    }
+    if prompt.is_empty() {
+        return error_response(&BridgeError::InvalidRequest("Gemini Task requires a non-empty user message".into()));
+    }
     let prompt_hash = crate::web::task::prompt_fingerprint(prompt);
+    let active = match pi::Active::claim(&binding_key, &prompt_hash).await {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
     if crate::web::task::is_uncertain_replay(&binding_key, &prompt_hash) {
         return error_response(&BridgeError::TaskIndeterminate(
             "previous Task turn outcome is unknown after upstream code 14; blind replay of the same prompt is blocked. Inspect the existing Task and send a different follow-up prompt.".into(),
         ));
     }
     let fp = crate::web::task::session_fingerprint(&binding_key);
+    // Reconstruct affinity from the persisted owner after restart or TTL expiry.
+    let saved = crate::web::task::load_binding(&binding_key)
+        .or_else(||crate::web::task::load_binding(&key))
+        .filter(|b|crate::web::task::binding_owned_by(b,t3_thread_id.as_deref()));
+    let mut excluded = Vec::new();
+    if let Some(owner) = saved.and_then(|b| b.account) {
+        let Some(idx) = state.pool.slots.iter().position(|s| s.email == owner) else {
+            return error_response(&BridgeError::Auth("Bound Task account unavailable".into()));
+        };
+        excluded.extend((0..state.pool.len()).filter(|i| *i != idx));
+        state.pool.note_affinity(Some(fp), idx);
+    } else if mode=="neon" && state.pool.slots.iter().any(|s|s.route.get().is_some()) {
+        excluded.extend(state.pool.slots.iter().enumerate().filter(|(_,s)|s.route.get().is_none()).map(|(i,_)|i));
+    }
     let model_key = cooldown_model_key(&body.model);
     let lease = match state
         .pool
-        .acquire(Some(fp), &[], Some(&model_key))
+        .acquire(Some(fp), &excluded, Some(&model_key))
         .await
     {
         Ok(lease) => lease,
@@ -2035,7 +2083,27 @@ async fn task_chat_completions(
         ),
         (false, _) => prompt.to_owned(),
     };
+    let child = match &t3_source {
+        Some(source) => crate::t3_context::is_delegated_child(source).await,
+        None => false,
+    };
+    let mut turn_id = crate::web::task::new_turn_id_with_prefix(if child { 'c' } else { 'a' });
+    let disabled = body.tool_choice.as_ref().is_some_and(|v|v=="none");
+    if disabled || !body.tools.is_empty() {
+        // A Pi turn stays identifiable even after disconnection or gateway restart.
+        turn_id.replace_range(1..2,"p");
+    }
+    let relay = match pi::Relay::open(&binding_key, &turn_id, &body).await {
+        Ok(relay) => relay,
+        Err(e) => return error_response(&e),
+    };
+    let full_prompt = if disabled {
+        format!("[All tool use is disabled for this turn. Answer directly.]\n{full_prompt}")
+    } else if relay.is_some() {
+        format!("[Current turn tool policy overrides prior tool routing: use @Gemini Task Dev pi_tools(turn_id) for available Pi tool names, pi_tools(turn_id,name) for exact schema, and pi_call(turn_id,name,request_id,arguments) with a JSON object and unique request_id per operation. Wait for each result. Reuse the same request_id on retry. Only the original Pi session may execute local actions. Never use direct file/shell tools, simulate calls, bypass a denial, or replay an uncertain outcome. For T3 use Pi tools when listed, otherwise only the scoped T3 tools supplied for this thread.]\n{full_prompt}")
+    } else { full_prompt };
     let turn = crate::web::task::TaskTurn {
+        turn_id,
         prompt: full_prompt,
         mode: mode.to_owned(),
         effort: crate::web::task::parse_effort(body.reasoning_effort.as_deref()).to_owned(),
@@ -2048,7 +2116,8 @@ async fn task_chat_completions(
     };
     let client = lease.client();
     let web = match client.as_ref() {
-        Client::Web(w) => w.clone(),
+        Client::Web(w) => TaskSession::Direct(w.session()),
+        Client::Profile(p) => TaskSession::Isolated(p.clone()),
         _ => {
             let e = BridgeError::ModelNotFound(body.model.clone());
             lease.release(Some(&e));
@@ -2140,6 +2209,7 @@ async fn task_chat_completions(
     let driver_new_conversation = started_new_conversation;
     let driven_observed = driver_observed.clone();
     tokio::spawn(async move {
+        let _active = active;
         let result = crate::web::task::run_task(
             &web,
             &turn,
@@ -2196,42 +2266,30 @@ async fn task_chat_completions(
         drop(itx);
         lease.release(release_err.as_ref());
     });
-    let cancel_fwd = cancel.clone();
-    let cancel_guard = cancel.clone();
     tokio::spawn(async move {
-        forward_task_stream(
-            btx,
-            &id,
-            &response_model,
-            created,
-            &mut irx,
-            include_usage,
-            cancel_fwd,
-        )
-        .await;
+        forward_task_stream(btx, &id, &response_model, created, &mut irx, include_usage, cancel, relay).await;
     });
-    let guarded = CancelOnDropStream {
-        inner: UnboundedReceiverStream::new(brx),
-        cancel: cancel_guard,
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .body(Body::from_stream(guarded))
-        .unwrap()
+    pi::response(brx)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_task_stream(
-    btx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, Infallible>>,
+    mut btx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, Infallible>>,
     id: &str,
     model: &str,
     created: i64,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::web::StreamItem>,
     include_usage: bool,
     cancel: Arc<AtomicBool>,
+    mut relay: Option<pi::Relay>,
 ) {
+    // Drop intermediate HTTP responses without cancelling the live Task.
+    // The full forwarder owns cancellation until final completion or disconnect.
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {self.0.store(true,Ordering::SeqCst);}
+    }
+    let _guard = Cancel(cancel.clone());
     let mut usage = Value::Null;
     let mut finish = "stop".to_owned();
     let mut has_tools = false;
@@ -2248,6 +2306,12 @@ async fn forward_task_stream(
             _ = btx.closed() => return,
             _ = heartbeat.tick() => {
                 if btx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).is_err() {
+                    return;
+                }
+            }
+            call = pi::Relay::next(&mut relay) => {
+                let Some(call)=call else {return};
+                if relay.as_mut().unwrap().exchange(call,&mut btx,id,model,created).await.is_none() {
                     return;
                 }
             }

@@ -1,0 +1,160 @@
+//! Optional account-pinned Task-only profile. Authentication stays inside Proteus.
+use super::*;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+use tokio_util::io::SyncIoBridge;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub account: String,
+    profile: String,
+    proxy: String,
+    pid: u32,
+    started: String,
+}
+
+impl Profile {
+    async fn start(
+        &self,
+        operation: &str,
+        body: Value,
+        model: Value,
+    ) -> Result<Child, BridgeError> {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mcp/proteus_task.py");
+        let mut process = Command::new(home.join("Projects/proteus-browser/.venv/bin/python"))
+            .arg("-EPB")
+            .arg(script)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| BridgeError::Unavailable("Profile worker unavailable".into()))?;
+        let data = json!({"operation":operation,"body":body,"model":model,"route":self});
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.to_string().as_bytes())
+            .await
+            .map_err(|_| BridgeError::Unavailable("Profile worker disconnected".into()))?;
+        Ok(process)
+    }
+    pub async fn catalog(&self) -> Result<Vec<Value>, BridgeError> {
+        let child = self.start("catalog", Value::Null, Value::Null).await?;
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|_| BridgeError::Unavailable("Profile worker failed".into()))?;
+        if !output.status.success() {
+            return Err(BridgeError::Auth(
+                "Check the signed-in Task profile, verified runtime and assigned route".into(),
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| BridgeError::Unavailable("Missing profile Task catalog".into()))
+    }
+}
+
+#[derive(Clone)]
+pub enum Session {
+    Direct(Arc<crate::web::transport::WebSession>),
+    Isolated(Profile),
+}
+impl Session {
+    pub async fn custom_mcp_servers(&self) -> Result<Vec<Value>, BridgeError> {
+        match self {
+            Self::Direct(s) => s.custom_mcp_servers().await,
+            Self::Isolated(p) => p.catalog().await,
+        }
+    }
+    pub async fn stop_task(&self, token: &str) -> Result<(), BridgeError> {
+        let p = match self {
+            Self::Isolated(p) => p,
+            Self::Direct(s) => return s.task_stop(token).await,
+        };
+        let request = json!({"querySignature":super::super::transport::TASK_STOP_QUERY,"variables":{"input":{"resumeToken":token,"partialResponseAlreadyPresented":true}}});
+        let child = p.start("executeQuery", request, Value::Null).await?;
+        if child
+            .wait_with_output()
+            .await
+            .is_ok_and(|s| s.status.success())
+        {
+            Ok(())
+        } else {
+            Err(BridgeError::Upstream("Profile Task stop failed".into()))
+        }
+    }
+    pub async fn task_fold<T: Send + 'static>(
+        &self,
+        variables: Value,
+        mut state: T,
+        observe: fn(&mut T, &Value),
+    ) -> Result<(usize, Value, T), BridgeError> {
+        let p = match self {
+            Self::Direct(s) => return s.task_fold(variables, state, observe).await,
+            Self::Isolated(p) => p,
+        };
+        let model =
+            super::super::transport::task_header(&variables, &uuid::Uuid::new_v4().to_string(), "");
+        let body =
+            json!({"querySignature":super::super::transport::TASK_QUERY,"variables":variables});
+        let mut child = p.start("executeSubscription", body, json!(model)).await?;
+        let read = SyncIoBridge::new(child.stdout.take().unwrap());
+        let unknown = || {
+            BridgeError::TaskIndeterminate("Profile Task disconnected. Check the original conversation before continuing. Do not replay.".into())
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            let (n, event) =
+                super::super::transport::task_result(std::io::BufReader::new(read), &mut |g| {
+                    observe(&mut state, g)
+                })?;
+            Ok::<_, BridgeError>((n, event, state))
+        })
+        .await
+        .map_err(|_| unknown())?
+        .map_err(|_| unknown())?;
+        if !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(unknown());
+        }
+        Ok(result)
+    }
+}
+
+/// Operator-only preflight before authorizing Dev. A single benign Task, no tools.
+#[tokio::test]
+#[ignore = "requires an explicitly verified live Proteus account"]
+async fn task_profile_preflight() {
+    let path = std::env::var("GEMINI_TASK_PREFLIGHT").unwrap();
+    let mut profiles: Vec<Profile> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(profiles.len(), 1);
+    let s = Session::Isolated(profiles.remove(0));
+    let marker = format!("check-{:012x}", rand::random::<u64>());
+    let mut vars = request(
+        &format!("Use no tools or files. Reply only with {marker}."),
+        None,
+        "neon",
+    )
+    .unwrap();
+    vars["input"]["request"]["requestedThinkingLevel"] = json!("THINKING_LEVEL_EXTENDED");
+    vars["input"]["request"]["enableTokenStreaming"] = json!(false);
+    let (n, event, ()) = s.task_fold(vars, (), |_, _| {}).await.unwrap();
+    let end = &event["data"]["generate"];
+    let turn = &end["turn"];
+    let r = &turn["response"];
+    let text = answer_text(r);
+    eprintln!(
+        "Task events={n} model={} effort={} matched={}",
+        r["modelAttributionName"],
+        r["thinkingLevel"],
+        text.trim() == marker
+    );
+    assert!(!classify_final_snapshot(end, turn, r, text, false, false).unwrap());
+    assert!(text.trim() == marker);
+}
