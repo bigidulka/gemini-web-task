@@ -444,6 +444,92 @@ fn request(prompt: &str, app: Option<Value>, mode: &str) -> Result<Value, Bridge
     )
 }
 
+fn error_code_is_14(value: &Value) -> bool {
+    let Some(code) = value.get("code") else {
+        return false;
+    };
+    if code.as_f64() == Some(14.0) {
+        return true;
+    }
+    if code.as_str().is_some_and(|s| s.trim() == "14" || s.trim() == "14.0") {
+        return true;
+    }
+    false
+}
+
+fn message_is_unavailable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("currently unavailable")
+        || lower.contains("service is unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("code 14")
+}
+
+/// Google Task stream can emit code 14 ("The service is currently unavailable")
+/// while the remote Task keeps running. Re-subscribing with the same resumeToken
+/// is safe; replaying the prompt is not.
+fn generation_error_is_unavailable(e: &Value) -> bool {
+    let g = &e["data"]["generate"];
+    if let Some(err) = g.get("error").filter(|v| v.is_object()) {
+        if error_code_is_14(err)
+            || err
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(message_is_unavailable)
+        {
+            return true;
+        }
+    }
+    if let Some(errors) = e.get("errors").and_then(Value::as_array) {
+        for item in errors {
+            if error_code_is_14(item)
+                || item
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(message_is_unavailable)
+            {
+                return true;
+            }
+            if let Some(ext) = item.get("extensions").filter(|v| v.is_object()) {
+                if error_code_is_14(ext) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn error_resume_token(e: &Value, shared: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    if let Some(token) = e["data"]["generate"]["resumeToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        if let Ok(mut slot) = shared.lock() {
+            *slot = Some(token.clone());
+        }
+        return Some(token);
+    }
+    shared.lock().ok().and_then(|g| g.clone())
+}
+
+fn resume_with_token(client_turn: &Value, token: &str) -> Value {
+    json!({"input":{"clientTurnId":client_turn,"resumeToken":token},
+        "isAgentDirectMessage":false,"includeClientMutatingOps":false})
+}
+
+const TASK_MAX_UNAVAILABLE_REATTACHES: u32 = 6;
+const TASK_MAX_UNAVAILABLE_ELAPSED: Duration = Duration::from_secs(120);
+
+fn unavailable_backoff(attempt: u32) -> Duration {
+    let secs = [1u64, 2, 4, 8, 15, 30]
+        .get(attempt as usize)
+        .copied()
+        .unwrap_or(30);
+    Duration::from_secs(secs)
+}
+
 fn check_generation(e: &Value) -> Result<(), BridgeError> {
     if e["errors"].as_array().is_some_and(|a| !a.is_empty())
         || !e["data"]["generate"]["error"].is_null()
@@ -986,10 +1072,136 @@ pub async fn run_task(
             _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
         };
         let mut resumes = 0u32;
+        let mut reattaches = 0u32;
         let started = Instant::now();
         let _ = count;
-        check_generation(&e)?;
         loop {
+            if generation_error_is_unavailable(&e) {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(BridgeError::Cancelled);
+                }
+                if reattaches >= TASK_MAX_UNAVAILABLE_REATTACHES
+                    || started.elapsed() >= TASK_MAX_UNAVAILABLE_ELAPSED
+                {
+                    tracing::error!(
+                        reattaches,
+                        "Task code 14 reattach budget exhausted; outcome unknown"
+                    );
+                    return Err(BridgeError::TaskIndeterminate(format!(
+                        "Task hit upstream code 14 (service unavailable) and could not be reattached after {reattaches} attempts; outcome unknown, do not replay the prompt"
+                    )));
+                }
+                let Some(token) = error_resume_token(&e, &resume_shared) else {
+                    tracing::error!("Task code 14 without a resumeToken; outcome unknown");
+                    return Err(BridgeError::TaskIndeterminate(
+                        "Task hit upstream code 14 before a resumeToken was observed; outcome unknown, do not replay the prompt".into(),
+                    ));
+                };
+                let ge = &e["data"]["generate"];
+                if let Some(err_cid) = ge["conversationId"].as_str().filter(|s| !s.is_empty()) {
+                    if !cid.is_null() && cid != err_cid {
+                        return Err(BridgeError::Upstream(
+                            "Gemini did not continue the selected Task".into(),
+                        ));
+                    }
+                    if state.chat.is_null() {
+                        state.chat = Value::String(err_cid.to_owned());
+                    } else if state.chat != err_cid {
+                        return Err(BridgeError::Upstream(
+                            "Task code 14 changed conversation".into(),
+                        ));
+                    }
+                }
+                if let Some(err_req) = ge["requestId"].as_str().filter(|s| !s.is_empty()) {
+                    if state.request.is_null() {
+                        state.request = Value::String(err_req.to_owned());
+                    } else if state.request != err_req {
+                        return Err(BridgeError::Upstream("Task code 14 changed request".into()));
+                    }
+                }
+                let delay = unavailable_backoff(reattaches);
+                tracing::warn!(
+                    attempt = reattaches + 1,
+                    delay_ms = delay.as_millis(),
+                    "Task code 14 unavailable; re-subscribing to same live turn without replay"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                }
+                let vars = resume_with_token(&client_turn, &token);
+                let next = tokio::select! {
+                    res = session.task_fold(vars, state, observe_task) => res,
+                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                };
+                reattaches += 1;
+                match next {
+                    Ok((more, next_event, next_state)) => {
+                        let _ = more;
+                        state = next_state;
+                        if generation_error_is_unavailable(&next_event) {
+                            e = next_event;
+                            continue;
+                        }
+                        let n = &next_event["data"]["generate"];
+                        if let Some(c) =
+                            n["conversationId"].as_str().filter(|s| !s.is_empty())
+                        {
+                            if !cid.is_null() && cid != c {
+                                return Err(BridgeError::Upstream(
+                                    "Gemini did not continue the selected Task".into(),
+                                ));
+                            }
+                            if !state.chat.is_null() && state.chat != c {
+                                return Err(BridgeError::Upstream(
+                                    "Task code 14 reattach changed conversation".into(),
+                                ));
+                            }
+                        }
+                        if let Some(r) = n["requestId"].as_str().filter(|s| !s.is_empty()) {
+                            if !state.request.is_null() && state.request != r {
+                                return Err(BridgeError::Upstream(
+                                    "Task code 14 reattach changed request".into(),
+                                ));
+                            }
+                        }
+                        let failed = next_event["errors"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                            || !n["error"].is_null()
+                            || !n.is_object();
+                        if failed {
+                            let raw = format!(
+                                "{} {}",
+                                next_event["errors"], n["error"]
+                            );
+                            let snippet: String = raw.chars().take(240).collect();
+                            return Err(BridgeError::TaskIndeterminate(format!(
+                                "Task code 14 re-subscribe was rejected ({snippet}); outcome unknown, do not replay the prompt"
+                            )));
+                        }
+                        tracing::info!(
+                            attempt = reattaches,
+                            "Task live turn reattached after code 14"
+                        );
+                        e = next_event;
+                        continue;
+                    }
+                    Err(err) => {
+                        if matches!(err, BridgeError::Cancelled) {
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            error = %err,
+                            "Task code 14 re-subscribe failed; outcome unknown"
+                        );
+                        return Err(BridgeError::TaskIndeterminate(format!(
+                            "Task code 14 followed by re-subscribe failure ({err}); outcome unknown, do not replay the prompt"
+                        )));
+                    }
+                }
+            }
+            check_generation(&e)?;
             let g = &e["data"]["generate"];
             if !g.is_object() {
                 return Err(BridgeError::Upstream("no Task generation event".into()));
@@ -1032,6 +1244,11 @@ pub async fn run_task(
             let _ = more;
             state = next_state;
             let n = &next["data"]["generate"];
+            if generation_error_is_unavailable(&next) {
+                resumes += 1;
+                e = next;
+                continue;
+            }
             check_generation(&next)?;
             if g["conversationId"] != n["conversationId"] || g["requestId"] != n["requestId"] {
                 return Err(BridgeError::Upstream(
@@ -1180,6 +1397,113 @@ pub fn provisional_binding(
 
 pub fn init_version() -> u32 {
     TASK_INIT_VERSION
+}
+
+pub fn prompt_fingerprint(prompt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(prompt.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct UncertainReplay {
+    prompt: String,
+    ts: i64,
+}
+
+const UNCERTAIN_TTL_SECS: i64 = 24 * 3600;
+
+fn uncertain_path() -> PathBuf {
+    if let Ok(path) = std::env::var("GEMINI_TASK_BRIDGE_SESSIONS") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path).with_extension("uncertain");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/state/gemini-unified-bridge/task-uncertain.json")
+}
+
+fn uncertain_store() -> &'static Mutex<HashMap<String, UncertainReplay>> {
+    static STORE: OnceLock<Mutex<HashMap<String, UncertainReplay>>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let mut map = HashMap::new();
+        if let Ok(raw) = std::fs::read(uncertain_path()) {
+            if let Ok(parsed) = serde_json::from_slice::<HashMap<String, UncertainReplay>>(&raw) {
+                map = parsed;
+            }
+        }
+        Mutex::new(map)
+    })
+}
+
+fn write_uncertain(map: &HashMap<String, UncertainReplay>) -> Result<(), BridgeError> {
+    let path = uncertain_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+    }
+    let data = serde_json::to_vec(map)
+        .map_err(|e| BridgeError::Internal(format!("task uncertain serialize: {e}")))?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&data)?;
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e| BridgeError::Internal(format!("task uncertain write: {e}")))
+}
+
+pub fn mark_task_uncertain(binding_key: &str, prompt_hash: &str) -> Result<(), BridgeError> {
+    let now = crate::account::now_unix();
+    let mut guard = uncertain_store()
+        .lock()
+        .map_err(|_| BridgeError::Internal("task uncertain store poisoned".into()))?;
+    guard.retain(|_, e| now - e.ts <= UNCERTAIN_TTL_SECS);
+    guard.insert(
+        binding_key.to_owned(),
+        UncertainReplay {
+            prompt: prompt_hash.to_owned(),
+            ts: now,
+        },
+    );
+    write_uncertain(&guard)
+}
+
+fn uncertain_matches(entry: &UncertainReplay, prompt_hash: &str, now: i64) -> bool {
+    entry.prompt == prompt_hash && now - entry.ts <= UNCERTAIN_TTL_SECS
+}
+
+pub fn is_uncertain_replay(binding_key: &str, prompt_hash: &str) -> bool {
+    let now = crate::account::now_unix();
+    let Ok(guard) = uncertain_store().lock() else {
+        return true;
+    };
+    guard
+        .get(binding_key)
+        .is_some_and(|e| uncertain_matches(e, prompt_hash, now))
+}
+
+pub fn clear_task_uncertain(binding_key: &str, prompt_hash: &str) {
+    let Ok(mut guard) = uncertain_store().lock() else {
+        return;
+    };
+    if guard
+        .get(binding_key)
+        .is_some_and(|e| e.prompt == prompt_hash)
+    {
+        guard.remove(binding_key);
+        if let Err(e) = write_uncertain(&guard) {
+            tracing::warn!(error = %e, "failed to clear uncertain Task marker");
+        }
+    }
 }
 
 fn classify_final_snapshot(
@@ -1521,6 +1845,45 @@ mod tests {
         assert!(binding_owned_by(&legacy, Some("t1")));
         assert!(!binding_owned_by(&legacy, Some("t2")));
         assert!(!binding_owned_by(&legacy, None));
+    }
+
+    #[test]
+    fn code14_is_reattached_with_resume_token_not_prompt() {
+        let e = json!({
+            "data": {"generate": {
+                "conversationId": "c_live",
+                "requestId": "r_live",
+                "error": {"code": 14.0, "message": "The service is currently unavailable."}
+            }}
+        });
+        assert!(generation_error_is_unavailable(&e));
+        let other = json!({"data": {"generate": {"error": {"code": 4, "message": "bad"}}}});
+        assert!(!generation_error_is_unavailable(&other));
+        let shared = Arc::new(Mutex::new(Some("resume-token".to_string())));
+        assert_eq!(error_resume_token(&e, &shared).as_deref(), Some("resume-token"));
+        let vars = resume_with_token(&json!("client-turn"), "resume-token");
+        assert_eq!(vars["input"]["resumeToken"], "resume-token");
+        assert_eq!(vars["input"]["clientTurnId"], "client-turn");
+        assert!(vars["input"].get("request").is_none());
+        assert!(vars["input"].get("query").is_none());
+        let err = BridgeError::TaskIndeterminate("outcome unknown".into());
+        assert_eq!(crate::openai::cooldown_for(&err, 0), 0);
+        assert!(!err.retryable());
+    }
+
+    #[test]
+    fn uncertain_replay_matches_only_same_prompt_before_ttl() {
+        let entry = UncertainReplay {
+            prompt: "abc".into(),
+            ts: 1000,
+        };
+        assert!(uncertain_matches(&entry, "abc", 1000 + 10));
+        assert!(!uncertain_matches(&entry, "other", 1001));
+        assert!(!uncertain_matches(
+            &entry,
+            "abc",
+            1000 + UNCERTAIN_TTL_SECS + 1
+        ));
     }
 
     #[test]
