@@ -8,9 +8,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
+use std::time::Duration;
 use url::{Host, Url};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,7 +114,12 @@ fn parse_proc_addr(raw: &str) -> Option<(u32, u16)> {
     Some((ip, port))
 }
 
-fn parse_tcp_inode(table: &str, peer: SocketAddr, server_port: u16) -> Option<u64> {
+fn parse_tcp_inode(
+    table: &str,
+    peer: SocketAddr,
+    server_ip: Ipv4Addr,
+    server_port: u16,
+) -> Option<u64> {
     let std::net::IpAddr::V4(peer_ip) = peer.ip() else {
         return None;
     };
@@ -133,7 +140,7 @@ fn parse_tcp_inode(table: &str, peer: SocketAddr, server_port: u16) -> Option<u6
         if local_port == peer.port()
             && remote_port == server_port
             && local == peer_ip
-            && remote.is_loopback()
+            && remote == server_ip
         {
             if let Ok(inode) = fields[9].parse::<u64>() {
                 if inode > 0 {
@@ -205,20 +212,219 @@ fn discover_in(
     proc_root: &std::path::Path,
     tcp_table: &str,
     peer: SocketAddr,
+    server_ip: Ipv4Addr,
     server_port: u16,
 ) -> Option<T3Source> {
-    if !peer.ip().is_loopback() {
+    if !peer.ip().is_loopback() || !server_ip.is_loopback() {
         return None;
     }
-    let inode = parse_tcp_inode(tcp_table, peer, server_port)?;
+    let inode = parse_tcp_inode(tcp_table, peer, server_ip, server_port)?;
     let pid = find_pi_pid_for_inode(inode, proc_root)?;
     read_proc_source(pid, proc_root)
 }
 
 /// Resolve the local T3 Pi process that owns a loopback HTTP connection.
-pub fn discover(peer: SocketAddr, server_port: u16) -> Option<T3Source> {
+pub fn discover(peer: SocketAddr, server_ip: Ipv4Addr, server_port: u16) -> Option<T3Source> {
     let table = fs::read_to_string("/proc/net/tcp").ok()?;
-    discover_in(std::path::Path::new("/proc"), &table, peer, server_port)
+    discover_in(
+        std::path::Path::new("/proc"),
+        &table,
+        peer,
+        server_ip,
+        server_port,
+    )
+}
+
+fn parse_stat_ppid(stat: &str) -> Option<i32> {
+    let (_, after) = stat.rsplit_once(')')?;
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Verify the connected control socket belongs to the real dev_gateway launched
+/// by gemini-task-probe.service before sending the T3 credential to it.
+pub fn verify_control_server(stream: &std::os::unix::net::UnixStream) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let ok = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ok != 0 || cred.uid != unsafe { libc::geteuid() } || cred.pid <= 0 {
+        return false;
+    }
+    let out = match std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "gemini-task-probe.service",
+            "-p",
+            "MainPID",
+            "--value",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return false,
+    };
+    let probe_pid: i32 = match String::from_utf8_lossy(&out.stdout).trim().parse() {
+        Ok(pid) if pid > 0 => pid,
+        _ => return false,
+    };
+    let stat = match fs::read_to_string(format!("/proc/{}/stat", cred.pid)) {
+        Ok(stat) => stat,
+        Err(_) => return false,
+    };
+    if parse_stat_ppid(&stat) != Some(probe_pid) {
+        return false;
+    }
+    let cmdline = fs::read(format!("/proc/{}/cmdline", cred.pid))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default();
+    cmdline.contains("dev_gateway.py") && cmdline.contains("serve")
+}
+
+use std::net::IpAddr;
+
+fn mcp_result_text(content_type: &str, body: &str) -> Option<String> {
+    let value: serde_json::Value = if content_type.contains("text/event-stream") {
+        let mut selected = None;
+        for line in body.lines() {
+            let Some(raw) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let item: serde_json::Value = serde_json::from_str(raw).ok()?;
+            if item.get("id") == Some(&serde_json::json!(2))
+                || item.get("result").is_some()
+                || item.get("error").is_some()
+            {
+                selected = Some(item);
+            }
+        }
+        selected?
+    } else {
+        serde_json::from_str(body).ok()?
+    };
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    let result = value.get("result")?;
+    if result.get("isError") == Some(&serde_json::json!(true)) {
+        return None;
+    }
+    let content = result.get("content")?.as_array()?;
+    for part in content {
+        if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn thread_payload_is_child(text: &str, thread_id: &str) -> Option<bool> {
+    if thread_id.starts_with("thread:delegated-task:") {
+        return Some(true);
+    }
+    let payload: serde_json::Value = serde_json::from_str(text).ok()?;
+    let thread = payload.get("thread")?;
+    let parent = thread.get("parentThreadId");
+    Some(parent.is_some_and(|p| !p.is_null()))
+}
+
+fn parse_control_mcp(content_type: &str, body: &str, thread_id: &str) -> Option<bool> {
+    let text = mcp_result_text(content_type, body)?;
+    thread_payload_is_child(&text, thread_id)
+}
+
+/// Query the source T3 thread. Returns true when it is a delegated child or
+/// when the check cannot be completed (fail closed for local recursion).
+pub async fn is_delegated_child(source: &T3Source) -> bool {
+    if source.thread_id.starts_with("thread:delegated-task:") {
+        return true;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return true;
+    };
+    let auth = format!("Bearer {}", source.token);
+    let init = client
+        .post(&source.url)
+        .header("Authorization", &auth)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "gemini-bridge", "version": "1.0.0"}
+            }
+        }))
+        .send()
+        .await;
+    let Ok(init) = init else {
+        return true;
+    };
+    let session = init
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let _ = init.text().await;
+    let mut req = client
+        .post(&source.url)
+        .header("Authorization", &auth)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "t3_thread_read",
+                "arguments": {
+                    "threadId": source.thread_id,
+                    "view": "messages",
+                    "limit": 1
+                }
+            }
+        }));
+    if let Some(session) = session {
+        req = req.header("Mcp-Session-Id", session);
+    }
+    let Ok(response) = req.send().await else {
+        return true;
+    };
+    if !response.status().is_success() {
+        return true;
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let Ok(body) = response.text().await else {
+        return true;
+    };
+    parse_control_mcp(&content_type, &body, &source.thread_id).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -260,11 +466,23 @@ mod tests {
         std::os::unix::fs::symlink("socket:[12345]", pid_dir.join("fd/3")).unwrap();
         let table = "  sl local rem st\n  0: 0100007F:8B68 0100007F:1F92 01 00000000:00000000 00:00000000 00000000 1000 0 12345 1 0 0 0 0 0\n";
         let peer: SocketAddr = "127.0.0.1:35688".parse().unwrap();
-        let src = discover_in(&dir, table, peer, 8082).unwrap();
+        let src = discover_in(&dir, table, peer, Ipv4Addr::LOCALHOST, 8082).unwrap();
         assert_eq!(src.thread_id, "parent-thread");
         assert_eq!(src.token, "secret-token");
         assert_eq!(src.runtime_mode, "full-access");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_thread_parent_and_stat_ppid() {
+        let stat = "1234 (dev (gw)) S 777 1 1 0 -1 4194304";
+        assert_eq!(parse_stat_ppid(stat), Some(777));
+        let child = r#"{"thread":{"threadId":"t","parentThreadId":"parent"}}"#;
+        assert_eq!(thread_payload_is_child(child, "t"), Some(true));
+        let top = r#"{"thread":{"threadId":"t","parentThreadId":null}}"#;
+        assert_eq!(thread_payload_is_child(top, "t"), Some(false));
+        let mcp = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"thread\":{\"parentThreadId\":\"p\"}}"}]}}"#;
+        assert_eq!(parse_control_mcp("application/json", mcp, "t"), Some(true));
     }
 
     #[test]
@@ -273,10 +491,14 @@ mod tests {
         // server side is 8082 (0x1F92); use matching remote port for client row
         let table = table.replace("1F5A", "1F92");
         let peer: SocketAddr = "127.0.0.1:35688".parse().unwrap();
-        assert_eq!(parse_tcp_inode(&table, peer, 0x1F92), Some(12345));
+        assert_eq!(parse_tcp_inode(&table, peer, Ipv4Addr::LOCALHOST, 0x1F92), Some(12345));
         let wrong_ip: SocketAddr = "127.0.0.2:35688".parse().unwrap();
-        assert_eq!(parse_tcp_inode(&table, wrong_ip, 0x1F92), None);
+        assert_eq!(parse_tcp_inode(&table, wrong_ip, Ipv4Addr::LOCALHOST, 0x1F92), None);
         let wrong_port: SocketAddr = "127.0.0.1:35689".parse().unwrap();
-        assert_eq!(parse_tcp_inode(&table, wrong_port, 0x1F92), None);
+        assert_eq!(parse_tcp_inode(&table, wrong_port, Ipv4Addr::LOCALHOST, 0x1F92), None);
+        assert_eq!(
+            parse_tcp_inode(&table, peer, Ipv4Addr::new(127, 0, 0, 2), 0x1F92),
+            None
+        );
     }
 }

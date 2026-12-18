@@ -98,24 +98,35 @@ def _start_agent(args, root):
     with _STARTED_LOCK:
         state = _load_state()
         existing = state.get(key)
-        if isinstance(existing, dict) and isinstance(existing.get("job"), str):
-            job_id = existing["job"]
-            try:
-                status = json.loads(dev_jobs.call("job_status", {"id": job_id}, root))
-                if status.get("state"):
-                    return json.dumps(status, ensure_ascii=False)
-            except (ValueError, KeyError, TypeError):
-                # The job may have been evicted from dev_jobs after 32 entries.
-                # Replay must never create a second child for the same call.
-                return json.dumps(
-                    {
-                        "id": job_id,
-                        "state": "expired",
-                        "exit_code": None,
-                        "bytes": 0,
-                    },
-                    ensure_ascii=False,
-                )
+        if isinstance(existing, dict):
+            if isinstance(existing.get("job"), str):
+                job_id = existing["job"]
+                try:
+                    status = json.loads(dev_jobs.call("job_status", {"id": job_id}, root))
+                    if status.get("state"):
+                        return json.dumps(status, ensure_ascii=False)
+                except (ValueError, KeyError, TypeError):
+                    # The job may have been evicted from dev_jobs after 32 entries.
+                    # Replay must never create a second child for the same call.
+                    return json.dumps(
+                        {
+                            "id": job_id,
+                            "state": "expired",
+                            "exit_code": None,
+                            "bytes": 0,
+                        },
+                        ensure_ascii=False,
+                    )
+            # A pending marker means the child may already have been spawned;
+            # never create a second one.
+            raise ValueError(
+                "agent_start already reserved for this call; check existing jobs before retrying"
+            )
+        state[key] = {"pending": True, "ts": time.time()}
+        try:
+            _save_state(state)
+        except OSError as e:
+            raise ValueError("Cannot persist agent_start reservation") from e
         # stdin, never an option or @file reference. Each job gets its own fresh Pi session.
         launcher = Path(__file__).resolve().with_name("pi-task")
         cmd = (
@@ -125,15 +136,30 @@ def _start_agent(args, root):
             + shlex.quote(str(launcher))
             + " --no-session -p"
         )
-        result = dev_jobs.call("job_start", {"command": cmd}, root)
+        try:
+            result = dev_jobs.call("job_start", {"command": cmd}, root)
+        except Exception:
+            state.pop(key, None)
+            try:
+                _save_state(state)
+            except OSError:
+                pass
+            raise
         try:
             job_id = json.loads(result).get("id")
-            if isinstance(job_id, str) and job_id:
-                state[key] = {"job": job_id, "ts": time.time()}
-                _save_state(state)
         except (ValueError, AttributeError, TypeError):
-            pass
-        return result
+            job_id = None
+        if isinstance(job_id, str) and job_id:
+            state[key] = {"job": job_id, "ts": time.time()}
+            try:
+                _save_state(state)
+            except OSError:
+                # The pending marker remains on disk and blocks any replay.
+                pass
+            return result
+        raise ValueError(
+            "agent_start did not return a job id; check existing jobs before retrying"
+        )
 
 
 def call(name, args, root):

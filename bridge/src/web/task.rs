@@ -78,7 +78,7 @@ pub struct Cursor {
     pub fp_history_version: Value,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub conversation_id: String,
     pub fp_history_version: Value,
@@ -144,16 +144,7 @@ pub fn load_binding(key: &str) -> Option<Binding> {
     store().lock().ok()?.map.get(key).cloned()
 }
 
-pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> {
-    let mut guard = store()
-        .lock()
-        .map_err(|_| BridgeError::Internal("task session store poisoned".into()))?;
-    let now = crate::account::now_unix();
-    if binding.updated_at == 0 {
-        binding.updated_at = now;
-    }
-    guard.map.insert(key.to_owned(), binding);
-    prune_bindings(&mut guard.map, now);
+fn write_map(map: &HashMap<String, Binding>) -> Result<(), BridgeError> {
     let path = store_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::DirBuilder::new()
@@ -161,7 +152,7 @@ pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> 
             .mode(0o700)
             .create(dir);
     }
-    let data = serde_json::to_vec(&guard.map)
+    let data = serde_json::to_vec(map)
         .map_err(|e| BridgeError::Internal(format!("task session serialize: {e}")))?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
@@ -175,6 +166,81 @@ pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> 
         std::fs::rename(&tmp, &path)
     };
     write().map_err(|e| BridgeError::Internal(format!("task session write: {e}")))
+}
+
+pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> {
+    let mut guard = store()
+        .lock()
+        .map_err(|_| BridgeError::Internal("task session store poisoned".into()))?;
+    let now = crate::account::now_unix();
+    if binding.updated_at == 0 {
+        binding.updated_at = now;
+    }
+    guard.map.insert(key.to_owned(), binding);
+    prune_bindings(&mut guard.map, now);
+    write_map(&guard.map)
+}
+
+fn claim_binding_in_map(
+    map: &mut HashMap<String, Binding>,
+    legacy_key: &str,
+    scoped_key: &str,
+    account: &str,
+    t3_thread_id: Option<&str>,
+    now: i64,
+) -> Option<Binding> {
+    let matches = |b: &Binding| {
+        b.account
+            .as_deref()
+            .is_none_or(|owner| owner == account)
+            && binding_owned_by(b, t3_thread_id)
+    };
+    if let Some(binding) = map.get(scoped_key).filter(|b| matches(b)) {
+        return Some(binding.clone());
+    }
+    let Some(tid) = t3_thread_id else {
+        return map.get(legacy_key).filter(|b| matches(b)).cloned();
+    };
+    let legacy = map.get(legacy_key).filter(|b| matches(b))?.clone();
+    if legacy.t3_thread_id.is_none() {
+        let mut claimed = legacy;
+        claimed.t3_thread_id = Some(tid.to_owned());
+        claimed.updated_at = now;
+        map.insert(legacy_key.to_owned(), claimed.clone());
+        map.insert(scoped_key.to_owned(), claimed.clone());
+        Some(claimed)
+    } else {
+        Some(legacy)
+    }
+}
+
+/// Load a binding for a session, atomically claiming a legacy unowned binding
+/// for a T3 thread. Persistence errors are returned to the caller.
+pub fn load_scoped_binding(
+    legacy_key: &str,
+    scoped_key: &str,
+    account: &str,
+    t3_thread_id: Option<&str>,
+) -> Result<Option<Binding>, BridgeError> {
+    let mut guard = store()
+        .lock()
+        .map_err(|_| BridgeError::Internal("task session store poisoned".into()))?;
+    let now = crate::account::now_unix();
+    let mut updated = guard.map.clone();
+    let result = claim_binding_in_map(
+        &mut updated,
+        legacy_key,
+        scoped_key,
+        account,
+        t3_thread_id,
+        now,
+    );
+    if updated != guard.map {
+        prune_bindings(&mut updated, now);
+        write_map(&updated)?;
+        guard.map = updated;
+    }
+    Ok(result)
 }
 
 pub fn binding_key_for(key: &str, t3_thread_id: Option<&str>) -> String {
@@ -705,6 +771,11 @@ impl T3Registration {
         use std::io::{BufRead, BufReader};
         let mut stream = std::os::unix::net::UnixStream::connect(path)
             .map_err(|e| BridgeError::Internal(format!("T3 control connect: {e}")))?;
+        if !crate::t3_context::verify_control_server(&stream) {
+            return Err(BridgeError::Internal(
+                "T3 control peer verification failed".into(),
+            ));
+        }
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut raw = serde_json::to_vec(payload)
@@ -792,10 +863,10 @@ pub async fn run_task(
     let session = web.session();
     let servers = session.custom_mcp_servers().await?;
     let app = app_mention(&servers, &turn.app_url)?;
-    let t3_child = turn
-        .t3
-        .as_ref()
-        .is_some_and(|s| s.thread_id.starts_with("thread:delegated-task:"));
+    let t3_child = match &turn.t3 {
+        Some(source) => crate::t3_context::is_delegated_child(source).await,
+        None => false,
+    };
     let turn_id = new_turn_id_with_prefix(if t3_child { 'c' } else { 'a' });
     let _t3_registration = match &turn.t3 {
         Some(source) => match T3Registration::register(&turn_id, source) {
@@ -1328,6 +1399,63 @@ mod tests {
         assert_eq!(b.mode, "neon");
         assert_eq!(b.account.as_deref(), Some("user@example.com"));
         assert!(b.updated_at > 0);
+    }
+
+    #[test]
+    fn legacy_binding_claim_is_atomic_and_thread_scoped() {
+        let mk = || Binding {
+            conversation_id: "c_legacy".into(),
+            fp_history_version: json!("response_committed"),
+            init: TASK_INIT_VERSION,
+            mode: "neon".into(),
+            actual: "Neon".into(),
+            effort: "extended".into(),
+            account: Some("u@example.com".into()),
+            t3_thread_id: None,
+            updated_at: 1,
+        };
+        let mut map = HashMap::new();
+        map.insert("session".into(), mk());
+        let a = claim_binding_in_map(
+            &mut map,
+            "session",
+            "session@t3:a",
+            "u@example.com",
+            Some("a"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(a.t3_thread_id.as_deref(), Some("a"));
+        assert_eq!(map["session"].t3_thread_id.as_deref(), Some("a"));
+        assert_eq!(map["session@t3:a"].conversation_id, "c_legacy");
+        assert!(claim_binding_in_map(
+            &mut map,
+            "session",
+            "session@t3:b",
+            "u@example.com",
+            Some("b"),
+            11,
+        )
+        .is_none());
+        let again = claim_binding_in_map(
+            &mut map,
+            "session",
+            "session@t3:a",
+            "u@example.com",
+            Some("a"),
+            12,
+        )
+        .unwrap();
+        assert_eq!(again.conversation_id, "c_legacy");
+        assert!(claim_binding_in_map(
+            &mut map,
+            "session",
+            "session",
+            "u@example.com",
+            None,
+            13,
+        )
+        .is_none());
     }
 
     #[test]
