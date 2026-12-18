@@ -419,6 +419,9 @@ pub fn cooldown_for(err: &BridgeError, streak: u32) -> i64 {
         // would only reject the retry (and the account is healthy). A stock
         // model-failure answer is the same: the account can serve the next turn.
         BridgeError::SilentTurn(_) | BridgeError::ModelFailed(_) => 0,
+        // The account is healthy; parking it would only make /health degraded
+        // and reject unrelated requests while the old Task outcome is unknown.
+        BridgeError::TaskIndeterminate(_) => 0,
         _ => TRANSIENT_COOLDOWN_SECS,
     }
 }
@@ -1977,6 +1980,12 @@ async fn task_chat_completions(
         &first_user,
     );
     let binding_key = crate::web::task::binding_key_for(&key, t3_thread_id.as_deref());
+    let prompt_hash = crate::web::task::prompt_fingerprint(prompt);
+    if crate::web::task::is_uncertain_replay(&binding_key, &prompt_hash) {
+        return error_response(&BridgeError::TaskIndeterminate(
+            "previous Task turn outcome is unknown after upstream code 14; blind replay of the same prompt is blocked. Inspect the existing Task and send a different follow-up prompt.".into(),
+        ));
+    }
     let fp = crate::web::task::session_fingerprint(&binding_key);
     let model_key = cooldown_model_key(&body.model);
     let lease = match state
@@ -2074,6 +2083,7 @@ async fn task_chat_completions(
                     lease.release(Some(&e));
                     return error_response(&e);
                 }
+                crate::web::task::clear_task_uncertain(&binding_key, &prompt_hash);
                 lease.pin_conversation(Some(fp));
                 lease.release(None);
                 let usage = reply.usage.clone();
@@ -2100,6 +2110,11 @@ async fn task_chat_completions(
                         &observed,
                     );
                 }
+                if matches!(e, BridgeError::TaskIndeterminate(_)) {
+                    if let Err(mark) = crate::web::task::mark_task_uncertain(&binding_key, &prompt_hash) {
+                        tracing::warn!(error = %mark, "failed to persist uncertain Task replay guard");
+                    }
+                }
                 lease.release(Some(&e));
                 error_response(&e)
             }
@@ -2119,6 +2134,7 @@ async fn task_chat_completions(
     let driver_mode = mode.to_owned();
     let driver_account = account_email;
     let driver_t3_thread = t3_thread_id.clone();
+    let driver_prompt_hash = prompt_hash.clone();
     let driver_cancel = cancel.clone();
     let driver_observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
     let driver_new_conversation = started_new_conversation;
@@ -2143,6 +2159,7 @@ async fn task_chat_completions(
                 );
                 match crate::web::task::save_binding(&driver_key, binding) {
                     Ok(()) => {
+                        crate::web::task::clear_task_uncertain(&driver_key, &driver_prompt_hash);
                         lease.pin_conversation(Some(fp));
                         let _ = itx.send(crate::web::StreamItem::Done {
                             finish_reason: "stop".into(),
@@ -2165,6 +2182,11 @@ async fn task_chat_completions(
                         driver_t3_thread.as_deref(),
                         &driver_observed,
                     );
+                }
+                if matches!(e, BridgeError::TaskIndeterminate(_)) {
+                    if let Err(mark) = crate::web::task::mark_task_uncertain(&driver_key, &driver_prompt_hash) {
+                        tracing::warn!(error = %mark, "failed to persist uncertain Task replay guard");
+                    }
                 }
                 tracing::warn!(error = %e, "Gemini Task turn failed");
                 let _ = itx.send(crate::web::StreamItem::Err(e.clone()));

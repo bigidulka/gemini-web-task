@@ -299,6 +299,10 @@ pub enum BridgeError {
     ModelFailed(String),
     #[error("upstream unavailable: {0}")]
     Unavailable(String),
+    /// The Task subscription broke (code 14 / service unavailable) and the
+    /// live turn could not be reattached. Never replay the prompt blindly.
+    #[error("task outcome unknown: {0}")]
+    TaskIndeterminate(String),
     /// Client disconnected / cancelled the request mid-flight. Never pollutes
     /// account health or triggers cooldowns.
     #[error("request cancelled by client")]
@@ -319,6 +323,7 @@ impl BridgeError {
             Self::ModelFailed(_) => 502,
             Self::SilentTurn(_) => 504,
             Self::Unavailable(_) => 503,
+            Self::TaskIndeterminate(_) => 504,
             Self::Cancelled => 499,
             Self::Internal(_) => 500,
         }
@@ -334,7 +339,8 @@ impl BridgeError {
             Self::Upstream(_)
             | Self::SilentTurn(_)
             | Self::ModelFailed(_)
-            | Self::Unavailable(_) => "upstream_error",
+            | Self::Unavailable(_)
+            | Self::TaskIndeterminate(_) => "upstream_error",
             Self::Cancelled => "cancelled_error",
             Self::Internal(_) => "internal_error",
         }
@@ -345,6 +351,7 @@ impl BridgeError {
             Self::ContextLength(_) => Value::String("context_length_exceeded".into()),
             Self::ModelNotFound(_) => Value::String("model_not_found".into()),
             Self::Quota(_) => Value::String("rate_limit_exceeded".into()),
+            Self::TaskIndeterminate(_) => Value::String("task_outcome_indeterminate".into()),
             _ => Value::Null,
         }
     }
