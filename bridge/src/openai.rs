@@ -110,6 +110,7 @@ struct AppState {
     pool: Arc<Pool>,
     api_key: Option<String>,
     only_models: Vec<String>,
+    listen_ip: std::net::Ipv4Addr,
     listen_port: u16,
 }
 
@@ -1008,10 +1009,18 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<()> {
             }
         });
     }
+    let addr: SocketAddr = format!("{}:{}", options.host, options.port).parse()?;
+    let listen_ip = match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip,
+        std::net::IpAddr::V6(_) => {
+            anyhow::bail!("IPv4 loopback listen host required for T3 control discovery")
+        }
+    };
     let state = Arc::new(AppState {
         pool,
         api_key: options.api_key,
         only_models: options.only_models,
+        listen_ip,
         listen_port: options.port,
     });
 
@@ -1024,7 +1033,6 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<()> {
         .route("/", get(health))
         .with_state(state);
 
-    let addr: SocketAddr = format!("{}:{}", options.host, options.port).parse()?;
     info!("serving OpenAI-compatible API on {addr}");
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
@@ -1950,9 +1958,10 @@ async fn task_chat_completions(
             "Gemini Task requires a non-empty user message".into(),
         ));
     }
+    let listen_ip = state.listen_ip;
     let listen_port = state.listen_port;
     let t3_source = tokio::task::spawn_blocking(move || {
-        crate::t3_context::discover(peer, listen_port)
+        crate::t3_context::discover(peer, listen_ip, listen_port)
     })
     .await
     .ok()
@@ -1979,25 +1988,18 @@ async fn task_chat_completions(
         Err(e) => return error_response(&e),
     };
     let account_email = lease.email().to_owned();
-    let account_matches = |b: &crate::web::task::Binding| {
-        b.account
-            .as_deref()
-            .is_none_or(|owner| owner == account_email)
-    };
-    let mut binding = crate::web::task::load_binding(&binding_key)
-        .filter(|b| account_matches(b) && crate::web::task::binding_owned_by(b, t3_thread_id.as_deref()));
-    if binding.is_none() && t3_thread_id.is_some() {
-        if let Some(mut legacy) = crate::web::task::load_binding(&key).filter(|b| {
-            account_matches(b)
-                && crate::web::task::binding_owned_by(b, t3_thread_id.as_deref())
-        }) {
-            if legacy.t3_thread_id.is_none() {
-                legacy.t3_thread_id = t3_thread_id.clone();
-                let _ = crate::web::task::save_binding(&key, legacy.clone());
-            }
-            binding = Some(legacy);
+    let binding = match crate::web::task::load_scoped_binding(
+        &key,
+        &binding_key,
+        &account_email,
+        t3_thread_id.as_deref(),
+    ) {
+        Ok(binding) => binding,
+        Err(e) => {
+            lease.release(None);
+            return error_response(&e);
         }
-    }
+    };
     let started_new_conversation = binding.is_none();
     let include_init = binding
         .as_ref()
