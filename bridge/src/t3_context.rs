@@ -337,8 +337,8 @@ fn thread_payload_is_child(text: &str, thread_id: &str) -> Option<bool> {
     }
     let payload: serde_json::Value = serde_json::from_str(text).ok()?;
     let thread = payload.get("thread")?;
-    let parent = thread.get("parentThreadId");
-    Some(parent.is_some_and(|p| !p.is_null()))
+    let parent = thread.get("parentThreadId")?;
+    Some(!parent.is_null())
 }
 
 fn parse_control_mcp(content_type: &str, body: &str, thread_id: &str) -> Option<bool> {
@@ -481,6 +481,8 @@ mod tests {
         assert_eq!(thread_payload_is_child(child, "t"), Some(true));
         let top = r#"{"thread":{"threadId":"t","parentThreadId":null}}"#;
         assert_eq!(thread_payload_is_child(top, "t"), Some(false));
+        let incomplete = r#"{"thread":{"threadId":"t"}}"#;
+        assert_eq!(thread_payload_is_child(incomplete, "t"), None);
         let mcp = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"thread\":{\"parentThreadId\":\"p\"}}"}]}}"#;
         assert_eq!(parse_control_mcp("application/json", mcp, "t"), Some(true));
     }
