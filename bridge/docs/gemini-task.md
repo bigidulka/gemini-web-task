@@ -57,6 +57,23 @@ pi -c   # продолжить тот же чат Gemini Task
   уходят один раз при создании чата Gemini Task. Dev-инструменты: `list/read/grep/write/edit/bash`,
   `skill_list/skill_read`, `job_*`, `agent_start`.
 
+## Длинные ходы (RESUMABLE) и привязка чата
+
+- Google отдаёт длинный Task-ход сегментами: HTTP-подписка может закрыться с
+  `phase=RESUMABLE` и `resumeToken`, хотя задача всё ещё выполняется
+  (`oxygenTurn.phase=STREAMING`). Мост продолжает ту же подписку с тем же
+  `clientTurnId` и `resumeToken` (без повторной отправки промпта/инструментов)
+  до финального состояния (`COMPLETED`/ошибка) или до бюджета 64 продолжений /
+  4 часов. Лог: `Task segment RESUMABLE; continuing`.
+- Если новый чат Task был создан, но первый ход упал после получения снимка с
+  `conversationId`, мост сохраняет provisional-привязку (с `fpHistoryVersion` из
+  снимка или `response_committed`) — следующая реплика Pi продолжит тот же чат,
+  а не создаст дубликат с `[Prior conversation context]`.
+- Ошибка `incomplete, empty or non-Task reply` классифицируется как
+  `ModelFailed`, а не транзиентный `Upstream`: она не парковит аккаунт в
+  120-секундный cooldown (иначе при одном рабочем аккаунте следующий запрос
+  получает 429 `all accounts cooling down`).
+
 ## Остановка (abort)
 
 - Когда HTTP-клиент (обычный `pi`) обрывает поток, мост выставляет `cancel`,

@@ -1888,6 +1888,30 @@ fn format_task_prior_history(messages: &[crate::protocol::Message]) -> Option<St
     }
 }
 
+fn persist_provisional_task_binding(
+    key: &str,
+    mode: &str,
+    account: &str,
+    observed: &Mutex<Option<crate::web::task::Cursor>>,
+) {
+    let Some(cursor) = observed.lock().ok().and_then(|slot| slot.clone()) else {
+        return;
+    };
+    let binding = crate::web::task::provisional_binding(mode, cursor, Some(account));
+    let conversation_id = binding.conversation_id.clone();
+    match crate::web::task::save_binding(key, binding) {
+        Ok(()) => tracing::info!(
+            conversation_id = %conversation_id,
+            "saved provisional Task binding after failed turn"
+        ),
+        Err(e) => tracing::warn!(
+            conversation_id = %conversation_id,
+            error = %e,
+            "failed to save provisional Task binding"
+        ),
+    }
+}
+
 async fn task_chat_completions(
     state: Arc<AppState>,
     headers: &axum::http::HeaderMap,
@@ -1942,6 +1966,7 @@ async fn task_chat_completions(
             .as_deref()
             .is_none_or(|owner| owner == account_email)
     });
+    let started_new_conversation = binding.is_none();
     let include_init = binding
         .as_ref()
         .is_none_or(|b| b.init != crate::web::task::init_version());
@@ -1950,6 +1975,12 @@ async fn task_chat_completions(
     } else {
         None
     };
+    if started_new_conversation {
+        tracing::info!(
+            prior_history = prior_history.is_some(),
+            "Task session has no binding; starting new conversation"
+        );
+    }
     let full_prompt = match (include_init, prior_history) {
         (true, Some(history)) => format!(
             "{}\n\n[Prior conversation context]\n{history}\n\n[User message]\n{prompt}",
@@ -1986,7 +2017,15 @@ async fn task_chat_completions(
         .is_some_and(|o| o.include_usage);
     let cancel = Arc::new(AtomicBool::new(false));
     if !body.stream {
-        let result = crate::web::task::run_task(&web, &turn, None, cancel).await;
+        let observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
+        let result = crate::web::task::run_task(
+            &web,
+            &turn,
+            None,
+            cancel,
+            Some(observed.clone()),
+        )
+        .await;
         return match result {
             Ok(reply) => {
                 let binding =
@@ -2012,6 +2051,9 @@ async fn task_chat_completions(
                 )
             }
             Err(e) => {
+                if started_new_conversation {
+                    persist_provisional_task_binding(&key, mode, &account_email, &observed);
+                }
                 lease.release(Some(&e));
                 error_response(&e)
             }
@@ -2031,8 +2073,18 @@ async fn task_chat_completions(
     let driver_mode = mode.to_owned();
     let driver_account = account_email;
     let driver_cancel = cancel.clone();
+    let driver_observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
+    let driver_new_conversation = started_new_conversation;
+    let driven_observed = driver_observed.clone();
     tokio::spawn(async move {
-        let result = crate::web::task::run_task(&web, &turn, Some(itx.clone()), driver_cancel).await;
+        let result = crate::web::task::run_task(
+            &web,
+            &turn,
+            Some(itx.clone()),
+            driver_cancel,
+            Some(driven_observed),
+        )
+        .await;
         let release_err = match result {
             Ok(reply) => {
                 let binding = crate::web::task::binding_from_reply(
@@ -2057,6 +2109,14 @@ async fn task_chat_completions(
                 }
             }
             Err(e) => {
+                if driver_new_conversation {
+                    persist_provisional_task_binding(
+                        &driver_key,
+                        &driver_mode,
+                        &driver_account,
+                        &driver_observed,
+                    );
+                }
                 tracing::warn!(error = %e, "Gemini Task turn failed");
                 let _ = itx.send(crate::web::StreamItem::Err(e.clone()));
                 Some(e)

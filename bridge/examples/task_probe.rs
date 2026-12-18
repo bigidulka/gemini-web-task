@@ -467,7 +467,7 @@ async fn run_line(
                 "Task stream changed conversation or request"
             );
         }
-        if g["phase"] != "RESUMABLE" || resumes == 2 {
+        if g["phase"] != "RESUMABLE" || resumes >= 64 {
             break;
         }
         let resume = resume_input(g, &client_turn)?;
