@@ -1,0 +1,76 @@
+# Gemini Task через обычный Pi
+
+Мост отдаёт Task-режим Gemini Web (`Remy`) как обычный OpenAI-совместимый upstream.
+Отдельный `pi-task`, extension и `task_probe` для этого не нужны.
+
+## Модели
+
+`GET /v1/models` (при `GEMINI_BRIDGE_BACKEND=web`) содержит:
+
+- `gemini-task-hydrogen`
+- `gemini-task-neon`
+- `gemini-task-carbon`
+
+Для обычного `pi` они прописаны в `~/.pi/agent/models.json` у провайдера
+`gemini-bridge` (`http://127.0.0.1:8082/v1`, `api: openai-completions`).
+Ключевые поля модели:
+
+```json
+{
+  "reasoning": true,
+  "thinkingLevelMap": {
+    "off": "standard", "medium": "medium", "high": "extended",
+    "minimal": null, "low": null, "xhigh": null, "max": null
+  },
+  "compat": {
+    "supportsDeveloperRole": true,
+    "supportsReasoningEffort": true,
+    "supportsUsageInStreaming": true,
+    "maxTokensField": "max_tokens",
+    "promptCacheKeyMode": "enabled",
+    "sendSessionAffinityHeaders": true,
+    "sessionAffinityFormat": "openai"
+  }
+}
+```
+
+`prompt_cache_key`/`session_id` из Pi связывают Pi-сессию с чатом Gemini Task;
+привязка хранится в `~/.local/state/gemini-unified-bridge/task-sessions.json`.
+
+## Запуск
+
+```bash
+pi --model gemini-bridge/gemini-task-hydrogen --thinking high
+pi -c   # продолжить тот же чат Gemini Task
+```
+
+## Что попадает в поток
+
+- `reasoning_content` — видимые резюме размышлений Gemini Task (`thoughts.thoughtSteps`).
+  Pi показывает их как обычный thinking-блок (`Ctrl+T` — свернуть/развернуть).
+- `content` — сначала строки о вызовах Dev MCP (`> ⚙ list · путь`, `> ✓ list 3ms · …`),
+  затем финальный ответ.
+- Инструменты выполняет сам Gemini Task через подключённый `@Gemini Task Dev` MCP
+  (туннель); мост только читает per-turn события `~/.local/state/gemini-task-mcp/events`.
+  OpenAI `tool_calls` не синтезируются, чтобы обычный Pi не выполнял их повторно.
+- Инструкции из системного промпта Pi (`project_context`/AGENTS.md, `cwd`, `addendum`)
+  уходят один раз при создании чата Gemini Task. Dev-инструменты: `list/read/grep/write/edit/bash`,
+  `skill_list/skill_read`, `job_*`, `agent_start`.
+
+## Остановка (abort)
+
+- Когда HTTP-клиент (обычный `pi`) обрывает поток, мост выставляет `cancel`,
+  создаёт `~/.local/state/gemini-task-mcp/events/<turn_id>.cancel` и отправляет
+  веб-мутацию остановки Task:
+  `graphqlSubscriptionChatTransportStopMutation` через
+  `POST /_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`
+  (`querySignature: 2/JhL8GIbdRGuC0vQBPDR5QO8bf0j8tbEVB0TOzsiOOFU=`,
+  `input: {resumeToken, partialResponseAlreadyPresented: true}`).
+- Опрос отмены в Dev MCP убивает активный `bash`/`grep` этого `turn_id`
+  (фоновые `job_start`/`agent_start` не отменяются, для них есть `job_stop`).
+- Финальный снапшот остановленного Task приходит как `COMPLETED` с пустым
+  текстом (без `responseAborted`). Мост считает это штатной остановкой,
+  сохраняет привязку с тем же `conversationId`, поэтому следующее сообщение
+  продолжает тот же чат Gemini Task с сохранённым контекстом.
+- Обнаружение обрыва клиента занимает до ~2–4 с: поток шлёт SSE-комментарии
+  `: keepalive`, чтобы ошибка записи случилась быстрее.

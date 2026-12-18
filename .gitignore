@@ -1,0 +1,15 @@
+# Rust build artifacts
+/bridge/target/
+/bridge/vendor/spidermonkey/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Runtime state / logs / local secrets
+/state/
+*.env
+*.log
+*.cookies
+.DS_Store
