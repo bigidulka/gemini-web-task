@@ -25,5 +25,5 @@ cat <<MSG
      cd "$REPO/bridge" && cargo build --release && cargo build --example task_probe
   3. Настроить ~/.config/gemini-task-mcp/{dev.enabled,tunnel.token} (0600) и домен туннеля.
   4. systemctl --user enable --now gemini-unified-bridge.service
-     systemctl --user start gemini-task-probe.service
+     systemctl --user enable --now gemini-task-probe.service
 MSG

@@ -76,6 +76,29 @@ pub struct Binding {
     pub mode: String,
     pub actual: String,
     pub effort: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+const MAX_BINDINGS: usize = 500;
+const BINDING_TTL_SECS: i64 = 30 * 86400;
+
+fn prune_bindings(map: &mut HashMap<String, Binding>, now: i64) {
+    let cutoff = now.saturating_sub(BINDING_TTL_SECS);
+    map.retain(|_, b| b.updated_at == 0 || b.updated_at >= cutoff);
+    if map.len() > MAX_BINDINGS {
+        let mut by_age: Vec<(String, i64)> = map
+            .iter()
+            .map(|(k, b)| (k.clone(), b.updated_at))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let drop_n = map.len() - MAX_BINDINGS;
+        for (k, _) in by_age.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
+    }
 }
 
 struct BindingStore {
@@ -109,11 +132,16 @@ pub fn load_binding(key: &str) -> Option<Binding> {
     store().lock().ok()?.map.get(key).cloned()
 }
 
-pub fn save_binding(key: &str, binding: Binding) -> Result<(), BridgeError> {
+pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> {
     let mut guard = store()
         .lock()
         .map_err(|_| BridgeError::Internal("task session store poisoned".into()))?;
+    let now = crate::account::now_unix();
+    if binding.updated_at == 0 {
+        binding.updated_at = now;
+    }
     guard.map.insert(key.to_owned(), binding);
+    prune_bindings(&mut guard.map, now);
     let path = store_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::DirBuilder::new()
@@ -184,7 +212,12 @@ fn extract_cwd(system: &str) -> Option<String> {
     for line in system.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        for prefix in ["current working directory:", "working directory:"] {
+        for prefix in [
+            "current working directory:",
+            "working directory:",
+            "local working directory:",
+            "cwd:",
+        ] {
             if lower.starts_with(prefix) {
                 let val = trimmed[prefix.len()..].trim().trim_matches('`');
                 if !val.is_empty() {
@@ -199,25 +232,39 @@ fn extract_cwd(system: &str) -> Option<String> {
 pub fn instructions_from_system(system: &str) -> String {
     let cwd = extract_cwd(system).unwrap_or_else(|| {
         std::env::current_dir()
+            .ok()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".into())
+            .filter(|s| !s.is_empty() && s != "/")
+            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| ".".into())
     });
     let mut parts: Vec<String> = Vec::new();
-    if let Some(preamble) = extract_tag(system, "preamble") {
-        if !preamble.is_empty()
-            && !preamble.contains("You are a coding assistant running inside pi")
-        {
-            parts.push(preamble.to_owned());
+    let has_pi_tags = system.contains("<preamble>")
+        || system.contains("<addendum>")
+        || system.contains("<project_context>")
+        || system.contains("<tools>");
+    if has_pi_tags {
+        if let Some(preamble) = extract_tag(system, "preamble") {
+            if !preamble.is_empty()
+                && !preamble.contains("You are a coding assistant running inside pi")
+            {
+                parts.push(preamble.to_owned());
+            }
         }
-    }
-    if let Some(addendum) = extract_tag(system, "addendum") {
-        if !addendum.is_empty() {
-            parts.push(addendum.to_owned());
+        if let Some(addendum) = extract_tag(system, "addendum") {
+            if !addendum.is_empty() {
+                parts.push(addendum.to_owned());
+            }
         }
-    }
-    if let Some(project) = extract_tag(system, "project_context") {
-        if !project.is_empty() {
-            parts.push(format!("[Instructions from Pi project context]\n{project}"));
+        if let Some(project) = extract_tag(system, "project_context") {
+            if !project.is_empty() {
+                parts.push(format!("[Instructions from Pi project context]\n{project}"));
+            }
+        }
+    } else {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
         }
     }
     parts.push(task_rules(&cwd));
@@ -850,7 +897,12 @@ pub async fn run_task(
     result
 }
 
-pub fn binding_from_reply(key: &str, mode: &str, reply: &TaskReply) -> Binding {
+pub fn binding_from_reply(
+    key: &str,
+    mode: &str,
+    reply: &TaskReply,
+    account: Option<&str>,
+) -> Binding {
     let _ = key;
     Binding {
         conversation_id: reply.cursor.conversation_id.clone(),
@@ -859,6 +911,8 @@ pub fn binding_from_reply(key: &str, mode: &str, reply: &TaskReply) -> Binding {
         mode: mode.to_owned(),
         actual: reply.model.clone(),
         effort: reply.effort_used.clone(),
+        account: account.map(str::to_owned),
+        updated_at: crate::account::now_unix(),
     }
 }
 
@@ -932,6 +986,31 @@ mod tests {
         let plain = "You are a coding assistant.\nCurrent working directory: `/home/u/repo`\n";
         let out_plain = instructions_from_system(plain);
         assert!(out_plain.contains("working directory is /home/u/repo."));
+        assert!(out_plain.contains("You are a coding assistant."));
+    }
+
+    #[test]
+    fn prune_bindings_drops_expired_and_enforces_cap() {
+        let mut map = HashMap::new();
+        let mk = |ts: i64| Binding {
+            conversation_id: "c_1".into(),
+            fp_history_version: json!("v1"),
+            init: 1,
+            mode: "hydrogen".into(),
+            actual: "4 Hydrogen".into(),
+            effort: "standard".into(),
+            account: Some("u@example.com".into()),
+            updated_at: ts,
+        };
+        let now = 2_000_000_000;
+        map.insert("stale".into(), mk(now - BINDING_TTL_SECS - 10));
+        for i in 0..(MAX_BINDINGS + 5) {
+            map.insert(format!("k{i}"), mk(now - (i as i64)));
+        }
+        prune_bindings(&mut map, now);
+        assert!(!map.contains_key("stale"));
+        assert_eq!(map.len(), MAX_BINDINGS);
+        assert!(map.contains_key("k0"));
     }
 
     #[test]
