@@ -939,6 +939,10 @@ impl Lease {
         self.pool.note_affinity(fp, self.idx);
     }
 
+    fn email(&self) -> &str {
+        &self.pool.slots[self.idx].email
+    }
+
     fn release(&self, err: Option<&BridgeError>) {
         if !self.released.swap(true, Ordering::Relaxed) {
             self.pool
@@ -1858,6 +1862,32 @@ fn task_session_key(
     crate::web::task::fallback_session_key(system, first_user)
 }
 
+fn format_task_prior_history(messages: &[crate::protocol::Message]) -> Option<String> {
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user")?;
+    if last_user_idx == 0 {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for m in &messages[..last_user_idx] {
+        let text = m.text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let role = match m.role.as_str() {
+            "user" => "User",
+            "assistant" => "Assistant",
+            other => other,
+        };
+        lines.push(format!("{role}: {trimmed}"));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n\n"))
+    }
+}
+
 async fn task_chat_completions(
     state: Arc<AppState>,
     headers: &axum::http::HeaderMap,
@@ -1896,17 +1926,40 @@ async fn task_chat_completions(
         &system,
         &first_user,
     );
-    let binding = crate::web::task::load_binding(&key);
+    let fp = crate::web::task::session_fingerprint(&key);
+    let model_key = cooldown_model_key(&body.model);
+    let lease = match state
+        .pool
+        .acquire(Some(fp), &[], Some(&model_key))
+        .await
+    {
+        Ok(lease) => lease,
+        Err(e) => return error_response(&e),
+    };
+    let account_email = lease.email().to_owned();
+    let binding = crate::web::task::load_binding(&key).filter(|b| {
+        b.account
+            .as_deref()
+            .is_none_or(|owner| owner == account_email)
+    });
     let include_init = binding
         .as_ref()
         .is_none_or(|b| b.init != crate::web::task::init_version());
-    let full_prompt = if include_init {
-        format!(
+    let prior_history = if binding.is_none() {
+        format_task_prior_history(&messages)
+    } else {
+        None
+    };
+    let full_prompt = match (include_init, prior_history) {
+        (true, Some(history)) => format!(
+            "{}\n\n[Prior conversation context]\n{history}\n\n[User message]\n{prompt}",
+            crate::web::task::instructions_from_system(&system)
+        ),
+        (true, None) => format!(
             "{}\n\n[User message]\n{prompt}",
             crate::web::task::instructions_from_system(&system)
-        )
-    } else {
-        prompt.to_owned()
+        ),
+        (false, _) => prompt.to_owned(),
     };
     let turn = crate::web::task::TaskTurn {
         prompt: full_prompt,
@@ -1917,16 +1970,6 @@ async fn task_chat_completions(
             fp_history_version: b.fp_history_version.clone(),
         }),
         app_url: crate::web::task::verified_url(),
-    };
-    let fp = crate::web::task::session_fingerprint(&key);
-    let model_key = cooldown_model_key(&body.model);
-    let lease = match state
-        .pool
-        .acquire(Some(fp), &[], Some(&model_key))
-        .await
-    {
-        Ok(lease) => lease,
-        Err(e) => return error_response(&e),
     };
     let client = lease.client();
     let web = match client.as_ref() {
@@ -1946,7 +1989,8 @@ async fn task_chat_completions(
         let result = crate::web::task::run_task(&web, &turn, None, cancel).await;
         return match result {
             Ok(reply) => {
-                let binding = crate::web::task::binding_from_reply(&key, mode, &reply);
+                let binding =
+                    crate::web::task::binding_from_reply(&key, mode, &reply, Some(&account_email));
                 if let Err(e) = crate::web::task::save_binding(&key, binding) {
                     lease.release(Some(&e));
                     return error_response(&e);
@@ -1985,13 +2029,18 @@ async fn task_chat_completions(
     let (itx, mut irx) = tokio::sync::mpsc::unbounded_channel::<crate::web::StreamItem>();
     let driver_key = key.clone();
     let driver_mode = mode.to_owned();
+    let driver_account = account_email;
     let driver_cancel = cancel.clone();
     tokio::spawn(async move {
         let result = crate::web::task::run_task(&web, &turn, Some(itx.clone()), driver_cancel).await;
         let release_err = match result {
             Ok(reply) => {
-                let binding =
-                    crate::web::task::binding_from_reply(&driver_key, &driver_mode, &reply);
+                let binding = crate::web::task::binding_from_reply(
+                    &driver_key,
+                    &driver_mode,
+                    &reply,
+                    Some(&driver_account),
+                );
                 match crate::web::task::save_binding(&driver_key, binding) {
                     Ok(()) => {
                         lease.pin_conversation(Some(fp));
@@ -3089,5 +3138,27 @@ mod tests {
         }];
         let err = parse_messages(&msgs, Backend::Web).unwrap_err();
         assert!(err.contains("image_url"), "got: {err}");
+    }
+
+    #[test]
+    fn task_prior_history_seeds_only_turns_before_last_user() {
+        use crate::protocol::{Message, Part};
+        let msg = |role: &str, text: &str| Message {
+            role: role.into(),
+            parts: vec![Part {
+                text: text.into(),
+                ..Default::default()
+            }],
+        };
+        assert!(format_task_prior_history(&[msg("user", "only")]).is_none());
+        let hist = format_task_prior_history(&[
+            msg("user", "first Q"),
+            msg("assistant", "first A"),
+            msg("user", "second Q"),
+        ])
+        .unwrap();
+        assert!(hist.contains("User: first Q"));
+        assert!(hist.contains("Assistant: first A"));
+        assert!(!hist.contains("second Q"));
     }
 }
