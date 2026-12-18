@@ -74,6 +74,25 @@ pi -c   # продолжить тот же чат Gemini Task
   120-секундный cooldown (иначе при одном рабочем аккаунте следующий запрос
   получает 429 `all accounts cooling down`).
 
+## T3 Code MCP из Task
+
+Если запрос пришёл от Pi-процесса, запущенного T3 Code, bridge находит этого
+клиента по loopback-сокету (`ConnectInfo`), читает его `T3_MCP_URL`,
+`T3_MCP_BEARER_TOKEN`, `T3CODE_THREAD_ID` и `T3_PI_RUNTIME_MODE`, проверяет
+loopback-endpoint и пишет приватный `~/.local/state/gemini-task-mcp/events/<turn>.t3.json`
+(mode `0600`) на время хода; после хода файл удаляется. Токены и endpoint не
+попадают в промпт, Dev MCP-события и ответы модели.
+
+Dev MCP отдаёт модели ограниченный набор T3-инструментов:
+`orchestrator_capabilities`, `t3_thread_read`, `t3_queue` (только `list`/`read`),
+`delegate_task`, `task_status`, `task_wait`. Они работают только в рамках
+исходного T3-треда: чужие `threadId`, project/environment и задачи отклоняются,
+`delegate_task` запрещён для делегированных дочерних тредов (рекурсия) и требует
+`full-access` у исходного треда. Повторный вызов `delegate_task` с тем же
+`clientRequestId`/аргументами при resume возвращает сохранённый результат и не
+создаёт второго T3-ребёнка. `agent_start` остаётся локальным Dev MCP-джобом и
+не считается T3-сабом.
+
 ## Остановка (abort)
 
 - Когда HTTP-клиент (обычный `pi`) обрывает поток, мост выставляет `cancel`,

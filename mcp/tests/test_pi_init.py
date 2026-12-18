@@ -4,14 +4,20 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "pi-task"
 SCRATCH = Path.home() / "Projects/_tmp/gem-task-init-tests"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import run_probe
 
 
 def test_pi_init():
+    assert run_probe.map_uid(1000, "         0          0 4294967295\n") == 1000
+    assert run_probe.map_uid(0, "         0       1000          1\n") == 1000
+    assert run_probe.map_uid(1001, "         0       1000          1\n") == 1001
     SCRATCH.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
         home = Path(tmp)
@@ -29,6 +35,9 @@ if turn:
         print(json.dumps(dict(id="a",tool="edit",phase="start",detail="file.ts")),file=out)
         print("bad event",file=out)
         print(json.dumps(dict(id="a",tool="edit",phase="end",detail="\x1bchanged\nOK",ok=True,ms=2)),file=out)
+if req["prompt"].endswith("PROBE_CRASH"):
+    print("probe boom https://x.invalid/private", file=sys.stderr, flush=True)
+    sys.exit(1)
 if req["prompt"].endswith("FAIL_BEFORE_SEND"):
     print(json.dumps(dict(error="catalog unavailable", not_submitted=True)), flush=True)
     sys.exit(0)
@@ -86,6 +95,24 @@ print(json.dumps(dict(completed=True, remy=True, text="OK", same_chat=True,
             capture_output=True,
         )
         assert "catalog unavailable" in failed.stdout + failed.stderr
+        crash = subprocess.run(
+            [LAUNCHER, "-p", "PROBE_CRASH"],
+            cwd=home,
+            env=env,
+            timeout=30,
+            text=True,
+            check=False,
+            capture_output=True,
+        )
+        assert crash.returncode != 0
+        crash_text = crash.stdout + crash.stderr
+        assert "Task probe exited before final reply" in crash_text
+        assert "probe boom" in crash_text
+        assert "x.invalid" not in crash_text
+        # A crash after sending keeps the reserved binding on purpose; clear the
+        # isolated test home before testing normal sessions in it.
+        for reserved in home.glob("**/.gemini-task/*"):
+            reserved.unlink()
         assert list(events.iterdir()) == [foreign]
         assert not any(p.is_file() for p in home.glob("**/.gemini-task/*"))
         turns = set()

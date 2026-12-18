@@ -77,6 +77,16 @@ def summary(tool, args, result):
         return first
     if tool == "edit":
         return f"{args['path'][:200]} · −{len(args['old_text'])} +{len(args['new_text'])} chars"
+    if tool == "delegate_task":
+        return (args.get("title") or args.get("role") or "task")[:120]
+    if tool in {"task_status", "task_wait", "task_cancel"}:
+        return str(args.get("taskId", "task"))[:120]
+    if tool == "t3_queue":
+        return str(args.get("action", "queue"))[:80]
+    if tool == "t3_thread_read":
+        return "source thread"
+    if tool == "orchestrator_capabilities":
+        return "providers/models"
     return args.get("path", args.get("name", args.get("cwd", ".")))[:240]
 
 

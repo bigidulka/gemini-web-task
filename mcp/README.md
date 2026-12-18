@@ -10,8 +10,9 @@ Python-часть связки: принимает вызовы инструме
 | `dev_gateway.py` | OAuth-шлюз `127.0.0.1:8767`: `/dev/mcp` (MCP JSON-RPC), `/.well-known/*`, `/authorize`, `/register`, `/token`; pairing через `approve <fingerprint>`, отзыв `revoke`. |
 | `dev_mcp.py` | Реализация Dev-инструментов (`DevHandler`, `make_server`, `call_tool`, схемы): `list`, `read`, `grep`, `write`, `edit`, `bash`, `skill_list`, `skill_read`, `job_start/status/log/stop`, `agent_start`. |
 | `dev_jobs.py` | Фоновые задания (`job_*`): до 32 записей, до 8 одновременных процессов, последние 256 KiB лога на задание. |
-| `dev_skills.py` | Навыки из `.pi/skills` и `.agents/skills` (проектный приоритет), запуск дочерних `agent_start`. |
-| `dev_events.py` | События инструментов для UI Pi (`~/.local/state/gemini-task-mcp/events/<turn_id>.jsonl`), отмена активных команд по `turn_id`. |
+| `dev_skills.py` | Навыки из `.pi/skills` и `.agents/skills` (проектный приоритет), запуск дочерних `agent_start` с дедупликацией повторов при resume. |
+| `dev_t3.py` | Ограниченный доступ к T3 Code MCP для T3-запущенного Task-хода: `orchestrator_capabilities`, `t3_thread_read`, `t3_queue` (list/read), `delegate_task`, `task_status`, `task_wait`. Токены/endpoint остаются на сервере; проверки source thread, запрет рекурсии/чужих тредов и idempotency `clientRequestId`. |
+| `dev_events.py` | События инструментов для UI Pi (`~/.local/state/gemini-task-mcp/events/<turn_id>.jsonl`), отмена активных команд по `turn_id`; рядом bridge пишет приватный `<turn_id>.t3.json` контекст T3 на время хода. |
 | `cloudflare/us_probe.py` | Запуск `dev_gateway.py serve` (или `probe.py`) на хостовой сети + `cloudflared tunnel --token-file ~/.config/gemini-task-mcp/tunnel.token` на `127.0.0.1:8767`. |
 | `probe.py` | Синтетический MCP-проба (3 инструмента вокруг `marker.txt`) для `--probe`/`--cycle-app`. |
 | `run_probe.py` | stdio-транспорт для `pi-task`/extension (запускает `bridge/target/debug/examples/task_probe`). |
@@ -68,7 +69,15 @@ Bearer access token (OAuth `authorization_code` + PKCE), `Origin` допуска
   без root-прав.
 - `job_*`: перезапуск Pi сохраняет процессы, перезапуск сервиса завершает и очищает журнал.
 - `agent_start`: дочерний `pi-task --no-session -p` (модель Hydrogen, правила своей папки, без
-  дальнейшего делегирования).
+  дальнейшего делегирования). Дочерний probe запускается через `systemd-run --user` от
+  корректного host UID (`/run/user/<uid>`), а stderr probe попадает в диагностику ошибок
+  (`Task probe exited before final reply (...)`). Повторный тот же вызов в том же `turn_id`
+  возвращает существующий job, а не запускает второго ребёнка.
+- T3-инструменты доступны только если Task-ход пришёл от Pi-процесса, запущенного T3 Code
+  (bridge находит клиента по loopback-сокету и читает его T3 env, не передавая токены модели).
+  `t3_thread_read`/`t3_queue` работают только с исходным тредом; `delegate_task` требует
+  `full-access`, запрещает рекурсию и чужие project/environment, дедуплицируется по
+  `clientRequestId`; `task_status`/`task_wait` видят только задачи, делегированные этим тредом.
 
 ## Проверки
 

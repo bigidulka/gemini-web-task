@@ -98,14 +98,35 @@ function watchTools(turn: string, ctx: ExtensionContext) {
   };
 }
 
+function cleanDiagnostic(text: string) {
+  return text
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/https?:\/\/\S+/g, "<url>")
+    .replace(/[A-Za-z0-9._~+\/-]{32,}/g, "<redacted>")
+    .trim()
+    .slice(-1200);
+}
+
 function start(env?: Record<string, string>) {
+  let stderr = "";
+  let spawnError: Error | undefined;
   const child = spawn("python3", [probe, "--stdio"], {
-    stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, ...env, GEMINI_TASK_CONNECTOR: dev ? "dev" : "probe" },
+    stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env, GEMINI_TASK_CONNECTOR: dev ? "dev" : "probe" },
   });
+  child.stderr?.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-8192); });
   const reader = createInterface({ input: child.stdout });
-  child.on("error", () => reader.close());
+  child.on("error", (err) => { spawnError = err; reader.close(); });
   child.stdin.on("error", () => child.kill());
-  return { child, lines: reader[Symbol.asyncIterator]() };
+  const diagnostics = () => {
+    const parts: string[] = [];
+    if (spawnError) parts.push(`spawn: ${spawnError.message}`);
+    if (child.exitCode !== null) parts.push(`exit ${child.exitCode}`);
+    if (child.signalCode) parts.push(`signal ${child.signalCode}`);
+    const detail = cleanDiagnostic(stderr);
+    if (detail) parts.push(`stderr: ${detail}`);
+    return parts.join("; ");
+  };
+  return { child, lines: reader[Symbol.asyncIterator](), diagnostics };
 }
 
 // Keep the US session warm. The continuation also works after the worker exits.
@@ -130,7 +151,12 @@ function transport(pi: ExtensionAPI) {
       while (true) {
         const line = await worker.lines.next();
         signal.throwIfAborted();
-        if (line.done) throw new Error("Task probe exited before final reply. Check the existing Task before resending.");
+        if (line.done) {
+          const info = worker.diagnostics();
+          throw new Error(
+            `Task probe exited before final reply${info ? ` (${info})` : ""}. Check the existing Task before resending.`,
+          );
+        }
         let frame;
         try { frame = JSON.parse(line.value); } catch { throw new Error("Invalid Task probe response"); }
         if (frame?.type === "text_delta" && typeof frame.delta === "string") {

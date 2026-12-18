@@ -78,6 +78,12 @@ def test_dev_mcp():
                     "job_status",
                     "job_stop",
                     "job_log",
+                    "orchestrator_capabilities",
+                    "t3_thread_read",
+                    "t3_queue",
+                    "delegate_task",
+                    "task_status",
+                    "task_wait",
                 }
                 rpc(
                     "tools/call",
