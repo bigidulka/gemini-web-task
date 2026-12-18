@@ -12,7 +12,7 @@ EVENTS = Path.home() / ".local/state/gemini-task-mcp/events"
 
 
 def active(turn):
-    if not isinstance(turn, str) or not re.fullmatch("[ac][0-9a-f]{31}", turn):
+    if not isinstance(turn, str) or not re.fullmatch("[ac][p0-9a-f][0-9a-f]{30}", turn):
         return None
     path = EVENTS / (turn + ".jsonl")
     try:
@@ -32,7 +32,7 @@ def active(turn):
 
 def cancelled(turn):
     """True once the bridge requested a stop for this turn."""
-    if not isinstance(turn, str) or not re.fullmatch("[ac][0-9a-f]{31}", turn):
+    if not isinstance(turn, str) or not re.fullmatch("[ac][p0-9a-f][0-9a-f]{30}", turn):
         return False
     path = EVENTS / (turn + ".cancel")
     try:

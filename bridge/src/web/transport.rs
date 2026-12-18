@@ -89,6 +89,8 @@ fn build_client() -> Result<reqwest::Client> {
         .map_err(|e| BridgeError::Unavailable(e.to_string()))
 }
 
+pub(super) const TASK_STOP_QUERY: &str = "2/JhL8GIbdRGuC0vQBPDR5QO8bf0j8tbEVB0TOzsiOOFU=";
+pub(super) const TASK_QUERY: &str = "2/2hfyULn66F/X1EseCAlOE2513cWrKZV0b7ratjyt2Qk=";
 impl WebSession {
     pub async fn bootstrap(profile: &str, account: Option<&str>) -> Result<Self> {
         let profile = profile.to_owned();
@@ -244,7 +246,6 @@ impl WebSession {
     /// mutation from the web UI (`graphqlSubscriptionChatTransportStopMutation`).
     pub async fn task_stop(&self, resume_token: &str) -> Result<(), BridgeError> {
         const ROOT: &str = "https://gemini.google.com/_/BardChatUi/graphql";
-        const STOP_QUERY: &str = "2/JhL8GIbdRGuC0vQBPDR5QO8bf0j8tbEVB0TOzsiOOFU=";
         use std::time::Duration;
         let xsrf = self
             .client
@@ -274,7 +275,7 @@ impl WebSession {
             .header("X-Framework-XSRF-Token", xsrf.trim())
             .timeout(Duration::from_secs(15))
             .json(&json!({
-                "querySignature": STOP_QUERY,
+                "querySignature": TASK_STOP_QUERY,
                 "variables": {"input": {
                     "resumeToken": resume_token,
                     "partialResponseAlreadyPresented": true
@@ -344,7 +345,6 @@ impl WebSession {
     async fn task_response(&self, variables: serde_json::Value) -> Result<reqwest::Response> {
         const ROOT: &str = "https://gemini.google.com/_/BardChatUi/graphql";
         // Public Relay document id from graphqlSubscriptionChatTransport.
-        const QUERY: &str = "2/2hfyULn66F/X1EseCAlOE2513cWrKZV0b7ratjyt2Qk=";
         use std::time::Duration;
         let xsrf = self
             .client
@@ -379,29 +379,11 @@ impl WebSession {
             ))
             .header("Accept", "application/json")
             .header("X-Framework-XSRF-Token", xsrf.trim());
-        let req = &variables["input"]["request"];
-        // The subscription falls back to Hydrogen if only the GraphQL fields are set.
-        // A resume carries only the handle and must not override its model.
-        if let Some(model) = wire::wc_catalog()
-            .iter()
-            .find(|m| req["requestedModeId"] == m.model_hash)
-        {
-            let level = match req["requestedThinkingLevel"].as_str() {
-                Some("THINKING_LEVEL_EXTENDED") => 2,
-                Some("THINKING_LEVEL_DEEP_THINK") => 3,
-                Some("THINKING_LEVEL_MEDIUM") => 4,
-                _ => 1,
-            };
-            let header = super::sse::build_model_header(
-                model,
-                level,
-                &self.gen_session_id,
-                &self.tokens.build_label,
-            );
+        if let Some(header) = task_header(&variables, &self.gen_session_id, &self.tokens.build_label) {
             post = post.header("x-goog-ext-525001261-bin", header);
         }
         let response = post
-            .json(&json!({"querySignature":QUERY,"variables":variables}))
+            .json(&json!({"querySignature":TASK_QUERY,"variables":variables}))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -1110,9 +1092,34 @@ async fn sign_in(
     Ok((tokens, cookie_header))
 }
 
+pub(super) fn task_header(variables:&serde_json::Value, session:&str, build:&str)->Option<String>{
+        let req = &variables["input"]["request"];
+        // The subscription falls back to Hydrogen if only the GraphQL fields are set.
+        // A resume carries only the handle and must not override its model.
+        if let Some(model) = wire::wc_catalog()
+            .iter()
+            .find(|m| req["requestedModeId"] == m.model_hash)
+        {
+            let level = match req["requestedThinkingLevel"].as_str() {
+                Some("THINKING_LEVEL_EXTENDED") => 2,
+                Some("THINKING_LEVEL_DEEP_THINK") => 3,
+                Some("THINKING_LEVEL_MEDIUM") => 4,
+                _ => 1,
+            };
+            let header = super::sse::build_model_header(
+                model,
+                level,
+                session,
+                build,
+            );
+            return Some(header);
+        }
+    None
+}
+
 // Relay sends an array of cumulative snapshots. Keeping all of them makes
 // memory quadratic in answer length. Keep one snapshot, or the first error.
-fn task_result(
+pub(super) fn task_result(
     mut reader: impl std::io::BufRead,
     observe: &mut dyn FnMut(&serde_json::Value),
 ) -> Result<(usize, serde_json::Value)> {

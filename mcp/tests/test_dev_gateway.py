@@ -96,6 +96,9 @@ def test_gateway():
             )
             grant = request("/token", urlencode(form))
             request("/token", urlencode(form), status=400)
+            g.write_private(Path(tmp) / "approve", g.digest(query))
+            form["code"] = request(req, status=302)
+            second = request("/token", urlencode(form))
             bearer = grant["access_token"]
             assert "result" in request(g.MCP, rpc, bearer)
             assert (Path(tmp) / "ok").read_text() == "test"
@@ -105,6 +108,7 @@ def test_gateway():
             request("/token", refresh)
             request("/token", refresh, status=400)
             request(g.MCP, rpc, bearer, status=401)
+            assert "result" in request(g.MCP, rpc, second["access_token"])
         finally:
             srv.shutdown()
 
