@@ -12,7 +12,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
+import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -20,8 +23,9 @@ from urllib.parse import urlsplit
 
 import dev_events
 
-EVENTS = dev_events.EVENTS
 STATE_PATH = Path.home() / ".local/state/gemini-task-mcp/t3-state.json"
+CONTROL_SOCKET = Path.home() / ".local/state/gemini-task-mcp/bridge-control.sock"
+T3_HTTP_TIMEOUT = 75
 TURN_RE = re.compile(r"[ac][0-9a-f]{31}")
 PROTOCOL = "2025-06-18"
 MAX_STATE_ENTRIES = 400
@@ -36,8 +40,9 @@ RUNTIME_RANK = {
 ROLES = {"implementation", "research", "review", "design", "test", "general"}
 
 _LOCK = threading.RLock()
-_DELEGATED = {}
 _THREAD_CACHE = {}
+_CONTEXTS = {}
+_CONTEXT_LOCK = threading.Lock()
 
 
 def _schema_type(name, description, required=(), read_only=False, **properties):
@@ -170,26 +175,9 @@ def _loopback_url(raw):
     return host, port
 
 
-def _context(turn):
-    if not isinstance(turn, str) or not TURN_RE.fullmatch(turn):
-        raise ValueError("T3 tools require a live turn_id")
-    path = EVENTS / f"{turn}.t3.json"
-    try:
-        info = path.lstat()
-    except OSError:
-        raise ValueError("T3 MCP is not attached to this turn")
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_nlink != 1
-        or info.st_mode & 0o077
-        or time.time() - info.st_mtime > 8 * 3600
-    ):
-        raise ValueError("Invalid T3 MCP context file")
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        raise ValueError("Invalid T3 MCP context file")
+def _validate_context(data):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid T3 MCP context")
     url = data.get("url")
     token = data.get("token")
     thread = data.get("thread_id")
@@ -219,11 +207,43 @@ def _context(turn):
     }
 
 
+def register_context(turn, data):
+    """Store a T3 source in gateway memory only; never write its token to disk."""
+    if not isinstance(turn, str) or not TURN_RE.fullmatch(turn):
+        raise ValueError("Invalid control turn_id")
+    ctx = _validate_context(data)
+    with _CONTEXT_LOCK:
+        _CONTEXTS[turn] = (time.time(), ctx)
+
+
+def unregister_context(turn):
+    with _CONTEXT_LOCK:
+        _CONTEXTS.pop(turn, None)
+
+
+def _context(turn):
+    if not isinstance(turn, str) or not TURN_RE.fullmatch(turn):
+        raise ValueError("T3 tools require a live turn_id")
+    with _CONTEXT_LOCK:
+        entry = _CONTEXTS.get(turn)
+        if not entry:
+            raise ValueError("T3 MCP is not attached to this turn")
+        created, ctx = entry
+        if time.time() - created > 8 * 3600:
+            _CONTEXTS.pop(turn, None)
+            raise ValueError("T3 MCP context expired")
+    return dict(ctx)
+
+
 def _optional_context(turn):
+    if isinstance(turn, str) and turn.startswith("c"):
+        raise ValueError("T3 recursion is forbidden for delegated child turns")
     try:
         return _context(turn)
-    except ValueError:
-        return None
+    except ValueError as exc:
+        if "not attached" in str(exc):
+            return None
+        raise
 
 
 def _rpc(ctx, method, params=None, session_id=None):
@@ -240,7 +260,7 @@ def _rpc(ctx, method, params=None, session_id=None):
     if session_id:
         headers["Mcp-Session-Id"] = session_id
     try:
-        conn = http.client.HTTPConnection(ctx["host"], ctx["port"], timeout=30)
+        conn = http.client.HTTPConnection(ctx["host"], ctx["port"], timeout=T3_HTTP_TIMEOUT)
         try:
             conn.request("POST", "/mcp", body, headers)
             response = conn.getresponse()
@@ -653,6 +673,128 @@ def _task_wait(ctx, args):
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
+
+
+def _peer_creds(conn):
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", raw)[:2]
+    except OSError:
+        return None
+
+
+def _default_peer_allowed(pid, uid):
+    if uid != os.getuid() or pid <= 0:
+        return False
+    try:
+        out = subprocess.check_output(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "gemini-unified-bridge",
+                "-p",
+                "MainPID",
+                "--value",
+            ],
+            text=True,
+            timeout=2,
+        ).strip()
+        return out.isdigit() and int(out) == pid and int(out) > 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class _ControlServer:
+    def __init__(self, path=None, peer_allowed=None):
+        self.path = Path(path or CONTROL_SOCKET)
+        self.peer_allowed = peer_allowed or _default_peer_allowed
+        self.stop = threading.Event()
+        self.sock = None
+        self.thread = None
+
+    def start(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            info = self.path.lstat()
+            if not (stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()):
+                raise ValueError("Control socket path is not a private socket")
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(self.path))
+        os.chmod(self.path, 0o600)
+        sock.listen(16)
+        sock.settimeout(0.5)
+        self.sock = sock
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def _serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        reply = {"ok": False, "error": "control error"}
+        with conn:
+            try:
+                creds = _peer_creds(conn)
+                if creds is None or not self.peer_allowed(*creds):
+                    raise ValueError("peer not authorized")
+                conn.settimeout(3)
+                data = bytearray()
+                while len(data) < 65536 and b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if b"\n" not in data:
+                    raise ValueError("incomplete control message")
+                msg = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+                if not isinstance(msg, dict):
+                    raise ValueError("invalid control message")
+                action = msg.get("action")
+                turn = msg.get("turn_id")
+                if action == "register":
+                    register_context(turn, msg)
+                elif action == "unregister":
+                    if isinstance(turn, str):
+                        unregister_context(turn)
+                else:
+                    raise ValueError("unknown control action")
+                reply = {"ok": True}
+            except Exception:
+                pass
+            try:
+                conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop.set()
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=1)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def start_control_server(path=None, peer_allowed=None):
+    return _ControlServer(path, peer_allowed).start()
 
 
 def call(name, arguments, root):

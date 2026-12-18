@@ -1,7 +1,8 @@
-"""Scoped T3 MCP proxy: auth context, guards, idempotency, foreign-thread denial."""
+"""Scoped T3 MCP proxy: memory context, guards, idempotency, no token files."""
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -11,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import dev_events
+import dev_jobs
 import dev_mcp
 import dev_skills
 import dev_t3
@@ -78,9 +80,7 @@ class FakeT3:
                     else:
                         payload = {}
                     result = {
-                        "content": [
-                            {"type": "text", "text": json.dumps(payload)}
-                        ],
+                        "content": [{"type": "text", "text": json.dumps(payload)}],
                         "isError": False,
                     }
                 body = json.dumps(
@@ -106,32 +106,139 @@ class FakeT3:
         self.thread.join()
 
 
+class FakeJobs:
+    def __init__(self):
+        self.starts = 0
+
+    def call(self, name, args, root):
+        if name == "job_start":
+            self.starts += 1
+            return json.dumps({"id": "job-1", "state": "running", "exit_code": None, "bytes": 0})
+        if name == "job_status":
+            raise ValueError("Unknown job or tool")
+        raise AssertionError(name)
+
+
+def test_control_server(path, events_dir):
+    turn = "a" + "3" * 31
+    server = dev_t3.start_control_server(
+        path, peer_allowed=lambda pid, uid: pid == os.getpid() and uid == os.getuid()
+    )
+    try:
+        ctx = {
+            "url": "http://127.0.0.1:3773/mcp",
+            "token": "control-secret-token",
+            "thread_id": "thread-control",
+            "runtime_mode": "full-access",
+        }
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(path))
+            sock.sendall(
+                (
+                    json.dumps({"action": "register", "turn_id": turn, **ctx}) + "\n"
+                ).encode()
+            )
+            assert json.loads(sock.recv(1024)) == {"ok": True}
+        stored = dev_t3._context(turn)
+        assert stored["thread_id"] == "thread-control"
+        assert not list(events_dir.glob("*.t3.json"))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(path))
+            sock.sendall(
+                json.dumps({"action": "unregister", "turn_id": turn}).encode() + b"\n"
+            )
+            assert json.loads(sock.recv(1024)) == {"ok": True}
+        try:
+            dev_t3._context(turn)
+        except ValueError as exc:
+            assert "not attached" in str(exc)
+        else:
+            raise AssertionError("context survived unregister")
+    finally:
+        server.close()
+    assert not path.exists()
+    denied = dev_t3.start_control_server(path, peer_allowed=lambda pid, uid: False)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(path))
+            sock.sendall(
+                (json.dumps({"action": "register", "turn_id": turn, **ctx}) + "\n").encode()
+            )
+            assert json.loads(sock.recv(1024))["ok"] is False
+    finally:
+        denied.close()
+
+
+def test_agent_start_dedupe_after_eviction(events_dir):
+    turn = "a" + "4" * 31
+    event_file = events_dir / f"{turn}.jsonl"
+    event_file.write_text("")
+    event_file.chmod(0o600)
+    old_events, old_state = dev_events.EVENTS, dev_skills.STATE_PATH
+    old_call = dev_skills.dev_jobs.call
+    fake = FakeJobs()
+    old_agents = None
+    try:
+        dev_events.EVENTS = events_dir
+        dev_skills.STATE_PATH = events_dir.parent / "agent-starts.json"
+        dev_skills.dev_jobs.call = fake.call
+        root = events_dir.parent
+        result = json.loads(
+            dev_skills.call(
+                "agent_start",
+                {"task": "offline child", "cwd": str(root), "turn_id": turn},
+                root,
+            )
+        )
+        assert result["id"] == "job-1" and fake.starts == 1
+        replay = json.loads(
+            dev_skills.call(
+                "agent_start",
+                {"task": "offline child", "cwd": str(root), "turn_id": turn},
+                root,
+            )
+        )
+        assert replay["id"] == "job-1" and replay["state"] == "expired"
+        assert fake.starts == 1
+        # A missing context plus delegated-child prefix is always denied.
+        child_turn = "c" + "4" * 31
+        try:
+            dev_t3.local_delegation_allowed(child_turn)
+        except ValueError as exc:
+            assert "recursion" in str(exc)
+        else:
+            raise AssertionError("delegated child prefix was not rejected")
+    finally:
+        dev_skills.dev_jobs.call = old_call
+        dev_events.EVENTS = old_events
+        dev_skills.STATE_PATH = old_state
+
+
 def run_test():
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    old = (dev_events.EVENTS, dev_t3.EVENTS, dev_t3.STATE_PATH)
+    old = (dev_t3.STATE_PATH,)
     with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
         base = Path(tmp)
         root = base / "project"
         root.mkdir()
         events = base / "events"
         events.mkdir(mode=0o700)
-        dev_events.EVENTS = events
-        dev_t3.EVENTS = events
         dev_t3.STATE_PATH = base / "state.json"
         dev_t3._THREAD_CACHE.clear()
         turn = "a" + "1" * 31
 
+        assert dev_t3.T3_HTTP_TIMEOUT >= 60
+        test_control_server(base / "control.sock", events)
+        test_agent_start_dedupe_after_eviction(events)
+
         with FakeT3() as fake:
-            context_path = events / f"{turn}.t3.json"
             context = {
                 "url": f"http://127.0.0.1:{fake.server.server_address[1]}/mcp",
                 "token": "secret-token-value",
                 "thread_id": "source-thread",
                 "runtime_mode": "full-access",
             }
-            context_path.write_text(json.dumps(context))
-            context_path.chmod(0o600)
-            (events / f"{turn}.jsonl").touch(mode=0o600)
+            dev_t3.register_context(turn, context)
 
             def call(name, **args):
                 args.setdefault("turn_id", turn)
@@ -155,7 +262,6 @@ def run_test():
                 assert str(fake.server.server_address[1]) not in out
                 return out
 
-            # Read-only tools and source-thread scoping.
             assert "providers" in text(call("orchestrator_capabilities"))
             own = text(call("t3_thread_read"))
             assert "source-thread" in own
@@ -195,7 +301,6 @@ def run_test():
                 clientRequestId="stable-worker-1",
             )
 
-            # Target scoping: only the current environment/project.
             assert "Foreign T3 environments" in error(
                 "delegate_task",
                 task="x",
@@ -224,24 +329,18 @@ def run_test():
             delegate_call = [a for n, a in fake.calls if n == "delegate_task"][-1]
             assert delegate_call["target"] == {"model": "some-model"}
 
-            # Child task status/wait only for tasks delegated from this source.
             task_id = first_obj["taskId"]
             assert "completed" in text(call("task_status", taskId=task_id))
             assert "DONE" in text(call("task_wait", taskId=task_id, timeoutMs=2000))
             assert "not delegated" in error("task_status", taskId="unknown-task")
 
-            # Non-full-access source mode cannot delegate or use T3 mutations.
-            context_path.write_text(json.dumps(dict(context, runtime_mode="auto")))
+            dev_t3.register_context(turn, dict(context, runtime_mode="auto"))
             assert "full-access" in error("delegate_task", task="x")
-            context_path.write_text(json.dumps(context))
+            dev_t3.register_context(turn, context)
 
-            # A delegated child thread cannot recurse via delegate_task or agent_start.
             fake.parent_thread = "source-thread-parent"
-            dev_events.EVENTS = events
-            # fresh turn context/cache for child check
             dev_t3._THREAD_CACHE.clear()
             assert "recursion" in error("delegate_task", task="nested")
-            dev_events.EVENTS = events
             try:
                 dev_skills.call(
                     "agent_start",
@@ -255,14 +354,7 @@ def run_test():
             fake.parent_thread = None
             dev_t3._THREAD_CACHE.clear()
 
-            # Invalid context files are rejected without exposing details.
-            context_path.chmod(0o644)
-            assert "Invalid T3 MCP context" in error("t3_thread_read")
-            context_path.chmod(0o600)
-
-        # Missing context fails closed.
-        context_path.unlink()
-        dev_events.EVENTS = events
+        dev_t3.unregister_context(turn)
         result = dev_mcp.call_tool(
             "orchestrator_capabilities",
             {"turn_id": turn, "cwd": str(root)},
@@ -271,8 +363,9 @@ def run_test():
         assert result.get("isError")
         assert "not attached" in result["content"][0]["text"]
 
-    dev_events.EVENTS, dev_t3.EVENTS, dev_t3.STATE_PATH = old
+    dev_t3.STATE_PATH = old[0]
     dev_t3._THREAD_CACHE.clear()
+    dev_t3._CONTEXTS.clear()
 
 
 if __name__ == "__main__":

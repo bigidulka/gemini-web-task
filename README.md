@@ -24,10 +24,11 @@ Dev gateway работает **на хостовой сети** (видит `127
 отдельного netns для MCP не нужна.
 
 Если Task-ход запущен из T3 Code, bridge привязывает его к исходному T3-треду (через loopback
-клиент Pi и его T3 env) и Dev MCP отдаёт ограниченные T3-инструменты: `orchestrator_capabilities`,
-`t3_thread_read`, `t3_queue`, `delegate_task`, `task_status`, `task_wait`. Токены и endpoint
-остаются на сервере; чужие треды/проекты/окружения и рекурсия запрещены, `delegate_task` и
-`agent_start` дедуплицируются при resume.
+клиент Pi и его T3 env) и передаёт контекст в память Dev gateway по Unix-сокету; Dev MCP отдаёт
+ограниченные T3-инструменты: `orchestrator_capabilities`, `t3_thread_read`, `t3_queue`,
+`delegate_task`, `task_status`, `task_wait`. Токены и endpoint не пишутся на диск и не попадают
+модели; чужие треды/проекты/окружения и рекурсия запрещены, привязки чатов ограничены
+`t3_thread_id`, `delegate_task` и `agent_start` дедуплицируются при resume.
 
 ---
 

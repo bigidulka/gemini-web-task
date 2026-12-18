@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlencode
 
 import probe
 from dev_mcp import DevHandler
+import dev_t3
 
 ORIGIN = os.environ.get("GEMINI_TASK_PUBLIC_ORIGIN", "https://gemini-task-lab.ternavoai.com").rstrip("/")
 MCP = "/dev/mcp"
@@ -332,7 +333,11 @@ if __name__ == "__main__":
         if not probe.MARKER_PATH.is_file():
             probe.write_marker(secrets.token_hex(16))
         probe.EXPECTED["marker"] = probe.read_marker()
-        with make_gateway(CONF, Path.home() / "Projects", probe.PORT) as server:
-            server.serve_forever()
+        control = dev_t3.start_control_server()
+        try:
+            with make_gateway(CONF, Path.home() / "Projects", probe.PORT) as server:
+                server.serve_forever()
+        finally:
+            control.close()
     else:
         sys.exit("Use serve, approve <pairing fingerprint> or revoke")

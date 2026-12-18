@@ -1,13 +1,22 @@
 """Discover Pi skill entry points without embedding the catalog in every prompt."""
 
+import hashlib
 import json
+import os
 import shlex
+import stat
 import threading
+import time
 from pathlib import Path
 
 import dev_events
 import dev_jobs
 import dev_t3
+
+STATE_PATH = Path.home() / ".local/state/gemini-task-mcp/agent-starts.json"
+STATE_TTL = 7 * 86400
+MAX_STATE = 500
+_STARTED_LOCK = threading.Lock()
 
 
 def skills(cwd):
@@ -25,53 +34,111 @@ def skills(cwd):
     return found
 
 
-_STARTED = {}
-_STARTED_LOCK = threading.Lock()
+def _load_state():
+    try:
+        info = STATE_PATH.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            return {}
+        data = json.loads(STATE_PATH.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _save_state(state):
+    now = time.time()
+    for key, entry in list(state.items()):
+        if not isinstance(entry, dict) or now - entry.get("ts", 0) > STATE_TTL:
+            del state[key]
+    if len(state) > MAX_STATE:
+        for key, _ in sorted(state.items(), key=lambda kv: kv[1].get("ts", 0))[
+            : len(state) - MAX_STATE
+        ]:
+            del state[key]
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
+    tmp = STATE_PATH.with_name(f".agent-starts.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        os.replace(tmp, STATE_PATH)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _start_key(turn, root, cwd, task):
+    raw = "\0".join((str(turn), str(root), str(cwd), str(task))).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _start_agent(args, root):
+    turn = args.get("turn_id")
+    dev_t3.local_delegation_allowed(turn)
+    path = dev_events.active(turn)
+    if not path or not path.name.startswith("a"):
+        raise ValueError("agent_start requires a live parent Pi turn_id")
+    if (
+        not root.is_absolute()
+        or not Path(args["cwd"]).is_absolute()
+        or not args["task"].strip()
+    ):
+        raise ValueError("Expected an absolute cwd and non-empty task")
+    key = _start_key(turn, root, args["cwd"], args["task"])
+    with _STARTED_LOCK:
+        state = _load_state()
+        existing = state.get(key)
+        if isinstance(existing, dict) and isinstance(existing.get("job"), str):
+            job_id = existing["job"]
+            try:
+                status = json.loads(dev_jobs.call("job_status", {"id": job_id}, root))
+                if status.get("state"):
+                    return json.dumps(status, ensure_ascii=False)
+            except (ValueError, KeyError, TypeError):
+                # The job may have been evicted from dev_jobs after 32 entries.
+                # Replay must never create a second child for the same call.
+                return json.dumps(
+                    {
+                        "id": job_id,
+                        "state": "expired",
+                        "exit_code": None,
+                        "bytes": 0,
+                    },
+                    ensure_ascii=False,
+                )
+        # stdin, never an option or @file reference. Each job gets its own fresh Pi session.
+        launcher = Path(__file__).resolve().with_name("pi-task")
+        cmd = (
+            "printf '%s' "
+            + shlex.quote(args["task"])
+            + " | GEMINI_TASK_CHILD=1 NODE_DISABLE_COMPILE_CACHE=1 "
+            + shlex.quote(str(launcher))
+            + " --no-session -p"
+        )
+        result = dev_jobs.call("job_start", {"command": cmd}, root)
+        try:
+            job_id = json.loads(result).get("id")
+            if isinstance(job_id, str) and job_id:
+                state[key] = {"job": job_id, "ts": time.time()}
+                _save_state(state)
+        except (ValueError, AttributeError, TypeError):
+            pass
+        return result
 
 
 def call(name, args, root):
     if name == "agent_start":
-        turn = args.get("turn_id")
-        dev_t3.local_delegation_allowed(turn)
-        path = dev_events.active(turn)
-        if not path or not path.name.startswith("a"):
-            raise ValueError("agent_start requires a live parent Pi turn_id")
-        if (
-            not root.is_absolute()
-            or not Path(args["cwd"]).is_absolute()
-            or not args["task"].strip()
-        ):
-            raise ValueError("Expected an absolute cwd and non-empty task")
-        # Resume replays of the same agent_start call must not start a second child.
-        key = (turn, str(root), args["cwd"], args["task"])
-        with _STARTED_LOCK:
-            existing = _STARTED.get(key)
-            if existing:
-                try:
-                    status = json.loads(dev_jobs.call("job_status", {"id": existing}, root))
-                    if status.get("state"):
-                        return json.dumps(status, ensure_ascii=False)
-                except (ValueError, KeyError):
-                    pass
-            # stdin, never an option or @file reference. Each job gets its own fresh Pi session.
-            launcher = Path(__file__).resolve().with_name("pi-task")
-            cmd = (
-                "printf '%s' "
-                + shlex.quote(args["task"])
-                + " | GEMINI_TASK_CHILD=1 NODE_DISABLE_COMPILE_CACHE=1 "
-                + shlex.quote(str(launcher))
-                + " --no-session -p"
-            )
-            result = dev_jobs.call("job_start", {"command": cmd}, root)
-            try:
-                job_id = json.loads(result).get("id")
-                if job_id:
-                    if len(_STARTED) >= 256:
-                        _STARTED.pop(next(iter(_STARTED)))
-                    _STARTED[key] = job_id
-            except (ValueError, AttributeError):
-                pass
-            return result
+        return _start_agent(args, root)
     catalog = skills(root)
     if name == "skill_list":
         return "\n".join(sorted(catalog)) or "No skills"
