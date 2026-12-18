@@ -1972,6 +1972,10 @@ async fn task_chat_completions(
         Ok(r) => r,
         Err(e) => return error_response(&BridgeError::InvalidRequest(e)),
     };
+    let include_usage = body
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.include_usage);
     let first_user = messages
         .iter()
         .find(|m| m.role == "user")
@@ -1984,6 +1988,23 @@ async fn task_chat_completions(
         .map(crate::protocol::Message::text)
         .unwrap_or_default();
     let prompt = last_user.trim();
+
+    // Pi sends compaction separately, without the live session key. Handle it
+    // before acquiring a slot, discovering T3, or creating a Gemini conversation.
+    if body.tools.is_empty() && body.messages.len() == 2 && body.messages[1].role == "user" {
+        if let Some(result) = pi::checkpoint(&system, prompt) {
+            let text = match result {
+                Ok(text) => text,
+                Err(e) => return error_response(&e),
+            };
+            let reply = Reply { text, finish_reason: "stop".into(), ..Default::default() };
+            return if body.stream {
+                stream_response(&body.model, reply, include_usage)
+            } else {
+                non_stream_response(&body.model, reply)
+            };
+        }
+    }
 
     let listen_ip = state.listen_ip;
     let listen_port = state.listen_port;
@@ -2124,10 +2145,7 @@ async fn task_chat_completions(
             return error_response(&e);
         }
     };
-    let include_usage = body
-        .stream_options
-        .as_ref()
-        .is_some_and(|o| o.include_usage);
+    let window = pi::window_tokens(&body);
     let cancel = Arc::new(AtomicBool::new(false));
     if !body.stream {
         let observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
@@ -2141,21 +2159,21 @@ async fn task_chat_completions(
         .await;
         return match result {
             Ok(reply) => {
-                let binding = crate::web::task::binding_from_reply(
+                if let Err(e) = crate::web::task::save_task_reply(
                     &binding_key,
                     mode,
                     &reply,
                     Some(&account_email),
                     t3_thread_id.as_deref(),
-                );
-                if let Err(e) = crate::web::task::save_binding(&binding_key, binding) {
+                ) {
                     lease.release(Some(&e));
                     return error_response(&e);
                 }
                 crate::web::task::clear_task_uncertain(&binding_key, &prompt_hash);
                 lease.pin_conversation(Some(fp));
                 lease.release(None);
-                let usage = reply.usage.clone();
+                let mut usage = reply.usage.clone();
+                pi::report_window(&mut usage, window);
                 let text = reply.text.clone();
                 let reasoning = reply.thoughts.clone();
                 non_stream_response(
@@ -2220,14 +2238,13 @@ async fn task_chat_completions(
         .await;
         let release_err = match result {
             Ok(reply) => {
-                let binding = crate::web::task::binding_from_reply(
+                match crate::web::task::save_task_reply(
                     &driver_key,
                     &driver_mode,
                     &reply,
                     Some(&driver_account),
                     driver_t3_thread.as_deref(),
-                );
-                match crate::web::task::save_binding(&driver_key, binding) {
+                ) {
                     Ok(()) => {
                         crate::web::task::clear_task_uncertain(&driver_key, &driver_prompt_hash);
                         lease.pin_conversation(Some(fp));
@@ -2267,7 +2284,7 @@ async fn task_chat_completions(
         lease.release(release_err.as_ref());
     });
     tokio::spawn(async move {
-        forward_task_stream(btx, &id, &response_model, created, &mut irx, include_usage, cancel, relay).await;
+        forward_task_stream(btx, &id, &response_model, created, &mut irx, include_usage, cancel, relay, window).await;
     });
     pi::response(brx)
 }
@@ -2282,6 +2299,7 @@ async fn forward_task_stream(
     include_usage: bool,
     cancel: Arc<AtomicBool>,
     mut relay: Option<pi::Relay>,
+    mut window: u64,
 ) {
     // Drop intermediate HTTP responses without cancelling the live Task.
     // The full forwarder owns cancellation until final completion or disconnect.
@@ -2311,12 +2329,16 @@ async fn forward_task_stream(
             }
             call = pi::Relay::next(&mut relay) => {
                 let Some(call)=call else {return};
-                if relay.as_mut().unwrap().exchange(call,&mut btx,id,model,created).await.is_none() {
+                let Some(tokens) = relay.as_mut().unwrap().exchange(call,&mut btx,id,model,created).await else {
                     return;
-                }
+                };
+                window = tokens;
             }
             item = rx.recv() => match item {
-                Some(item) => {
+                Some(mut item) => {
+                    if let StreamItem::Done { usage, .. } = &mut item {
+                        pi::report_window(usage, window);
+                    }
                     if let Some(err) = send_stream_item(
                         &btx, id, model, created, item, &mut usage, &mut finish, &mut has_tools,
                     ) {

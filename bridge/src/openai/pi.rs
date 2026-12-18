@@ -13,7 +13,7 @@ struct Pending {
     key: String,
     model: String,
     name: String,
-    tx: oneshot::Sender<(Output, Value)>,
+    tx: oneshot::Sender<(Output, Value, u64)>,
 }
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> = LazyLock::new(Default::default);
 type Runs = HashMap<String, (String, tokio::sync::watch::Sender<()>)>;
@@ -61,6 +61,29 @@ pub(super) fn response(
         .header("cache-control", "no-cache")
         .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
         .unwrap()
+}
+
+// Pi triggers compaction from the last response's usage. Measure the local
+// window with its JS length / 4 heuristic, even when Gemini sees only a delta.
+pub(super) fn window_tokens(body: &ChatRequest) -> u64 {
+    let len = |s: &str| s.encode_utf16().count() as u64;
+    let mut tokens = 0;
+    for msg in &body.messages {
+        let mut chars = msg.content.as_ref().map_or(0, |c| len(&content_to_text(c)));
+        for call in msg.tool_calls.iter().flatten() {
+            chars += len(&call.function.name) + len(&call.function.arguments);
+        }
+        tokens += chars.div_ceil(4);
+    }
+    for tool in &body.tools {
+        tokens += len(&serde_json::to_string(&tool.function).unwrap_or_default()).div_ceil(4);
+    }
+    tokens
+}
+
+pub(super) fn report_window(usage: &mut crate::protocol::Usage, tokens: u64) {
+    usage.prompt_tokens = tokens;
+    usage.total_tokens = tokens + usage.completion_tokens;
 }
 
 // Never treat a late, duplicate or uncorrelated result as a new user prompt.
@@ -118,7 +141,9 @@ pub(super) fn resume(key: &str, body: &ChatRequest) -> Option<Response> {
     if !updates.is_empty() {
         message["user_updates"] = json!(updates);
     }
-    if map.remove(id).unwrap().tx.send((tx, message)).is_err() {
+    let pending = map.remove(id).unwrap();
+    drop(map);
+    if pending.tx.send((tx, message, window_tokens(body))).is_err() {
         return bad();
     }
     Some(response(rx))
@@ -212,7 +237,7 @@ impl Relay {
         id: &str,
         model: &str,
         created: i64,
-    ) -> Option<()> {
+    ) -> Option<u64> {
         let call_id = call["id"].as_str()?;
         let name = call["name"].as_str()?;
         if !self.names.contains(name) || !call["arguments"].is_object() {
@@ -252,7 +277,7 @@ impl Relay {
             None
         };
         PENDING.lock().unwrap().remove(call_id);
-        let (next, content) = result?;
+        let (next, content, tokens) = result?;
         *out = next;
         out.send(chunk(json!({"role":"assistant","content":""}), Value::Null))
             .ok()?;
@@ -262,7 +287,8 @@ impl Relay {
             .get_mut()
             .write_all(raw.as_bytes())
             .await
-            .ok()
+            .ok()?;
+        Some(tokens)
     }
 }
 
@@ -285,7 +311,7 @@ async fn task_tool_handoff_stays_scoped_and_consumes_result_once() {
                 1,
             )
             .await
-            .unwrap();
+            .unwrap()
     });
     let chunk = rx.recv().await.unwrap().unwrap();
     assert!(std::str::from_utf8(&chunk).unwrap().contains("call_unique"));
@@ -305,7 +331,8 @@ async fn task_tool_handoff_stays_scoped_and_consumes_result_once() {
     let mut late = body;
     late.messages.pop();
     assert_eq!(resume("source", &late).unwrap().status(), 400);
-    driver.await.unwrap();
+    // Including the post-tool child notification, not only the initial prompt.
+    assert_eq!(driver.await.unwrap(), 7);
     let line = BufReader::new(b)
         .lines()
         .next_line()
@@ -339,4 +366,127 @@ async fn task_concurrent_followup_waits_for_previous_cursor() {
     assert!(!next.is_finished());
     drop(first);
     assert!(next.await.unwrap().is_ok());
+}
+
+// Pi's summary requests have no session identity. The durable history stays in
+// Gemini. Retain bounded, verbatim excerpts for Pi and subsequent handoffs.
+const SUMMARY_SYSTEM: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+fn excerpt(s: &str, head: usize, tail: usize) -> String {
+    let Some((start, _)) = s.char_indices().nth(head) else {
+        return s.to_owned();
+    };
+    let end = s
+        .char_indices()
+        .rev()
+        .nth(tail)
+        .map_or(0, |(n, c)| n + c.len_utf8());
+    if end <= start {
+        s.to_owned()
+    } else {
+        format!("{}\n[… excerpt …]\n{}", &s[..start], &s[end..])
+    }
+}
+
+pub(super) fn checkpoint(system: &str, prompt: &str) -> Option<Result<String, BridgeError>> {
+    if system.trim() != SUMMARY_SYSTEM {
+        return None;
+    }
+    let (history, previous, instructions) = if let Some(input) =
+        prompt.strip_prefix("# Conversation\n")
+    {
+        let (history, instructions) = input.rsplit_once("\n\n# Instructions\n")?;
+        instructions
+            .strip_prefix("The messages above are earlier context from an ongoing conversation.")?;
+        (history, "", instructions)
+    } else {
+        let input = prompt.strip_prefix("<conversation>\n")?;
+        let (history, rest) = input.rsplit_once("\n</conversation>\n\n")?;
+        if let Some(update) = rest.strip_prefix("<previous-summary>\n") {
+            let (previous, instructions) = update.rsplit_once("\n</previous-summary>\n\n")?;
+            instructions
+                .strip_prefix("The messages above are NEW conversation messages to incorporate")?;
+            (history, previous, instructions)
+        } else {
+            rest.strip_prefix("The messages above are a conversation to summarize.")?;
+            (history, "", rest)
+        }
+    };
+    let mut users = String::new();
+    let mut progress = String::new();
+    let mut target = None;
+    let mut calls = 0;
+    for block in history.split("\n\n") {
+        if block.starts_with("[User]: ") {
+            target = Some(&mut users);
+        } else if block.starts_with("[Assistant]: ") {
+            target = Some(&mut progress);
+        } else if block.starts_with("[Assistant tool calls]: ")
+            || block.starts_with("[Tool result]: ")
+        {
+            calls += usize::from(block.starts_with("[Assistant tool calls]: "));
+            target = None;
+        }
+        if let Some(out) = &mut target {
+            out.push_str(block);
+            out.push_str("\n\n");
+        }
+    }
+    if users.is_empty() && progress.is_empty() && calls == 0 && previous.is_empty() {
+        return Some(Err(BridgeError::InvalidRequest(
+            "Pi checkpoint has no usable history".into(),
+        )));
+    }
+    let focus = instructions
+        .split_once("\n\nAdditional focus: ")
+        .map_or("", |(_, s)| s);
+    let mut text = excerpt(previous, 4096, 2048);
+    text.push_str("\n\n## Pi checkpoint — historical excerpts\n");
+    if !focus.is_empty() {
+        text.push_str(&format!("Focus: {}\n", excerpt(focus, 256, 256)));
+    }
+    text.push_str(&excerpt(&users, 1024, 3072));
+    text.push_str(&excerpt(&progress, 512, 3584));
+    text.push_str(&format!(
+        "\nTool request groups: {calls}. Check results before repeating actions."
+    ));
+    Some(Ok(text.trim().to_owned()))
+}
+
+#[test]
+fn task_checkpoint_is_local_bounded_and_preserves_updates() {
+    let initial = format!("<conversation>\n[User]: goal {}\n\n[Assistant tool calls]: read(secret)\n\n[Tool result]: raw\n\nmore\n\n[User]: решение\n\n[Assistant]: done\n</conversation>\n\nThe messages above are a conversation to summarize.", "я".repeat(730000));
+    let checkpoint_text = |p| checkpoint(SUMMARY_SYSTEM, p).unwrap().unwrap();
+    let first = checkpoint_text(&initial);
+    assert!(first.contains("goal") && first.contains("решение") && first.contains("done"));
+    assert!(first.chars().count() < 4500 && !first.contains("secret") && !first.contains("raw"));
+    let update = format!("<conversation>\n[User]: next\n</conversation>\n\n<previous-summary>\n{first}\n</previous-summary>\n\nThe messages above are NEW conversation messages to incorporate\n\nAdditional focus: tests");
+    let next = checkpoint_text(&update);
+    assert!(next.contains("goal") && next.contains("next") && next.contains("tests"));
+    let split = "# Conversation\n[Assistant]: ready\n\n# Instructions\nThe messages above are earlier context from an ongoing conversation.";
+    assert!(checkpoint_text(split).contains("ready"));
+    assert!(checkpoint("regular", &initial).is_none());
+    assert!(checkpoint(SUMMARY_SYSTEM, "ordinary question").is_none());
+}
+
+#[test]
+fn task_usage_includes_pi_history_and_resets_after_compaction() {
+    let mut body: ChatRequest =
+        serde_json::from_value(json!({"model":"gemini-task-neon","messages":[
+            {"role":"user","content":[{"type":"text","text":"я".repeat(730000)}]},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"go"}
+        ]}))
+        .unwrap();
+    let mut usage = crate::protocol::Usage {
+        completion_tokens: 3,
+        ..Default::default()
+    };
+    report_window(&mut usage, window_tokens(&body));
+    assert_eq!(usage.total_tokens, 182505);
+    body.messages[0].content = Some(json!("🧪📍"));
+    report_window(&mut usage, window_tokens(&body));
+    assert_eq!((usage.prompt_tokens, usage.total_tokens), (3, 6));
 }

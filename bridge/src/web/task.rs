@@ -588,6 +588,17 @@ fn answer_text(response: &Value) -> &str {
         .unwrap_or("")
 }
 
+// Gemini can mark a permission card COMPLETED. Withhold its URL from the
+// very first streamed fragment, including snapshots with leading whitespace.
+fn action_card(text: &str, partial: bool) -> bool {
+    let value = text.trim();
+    ["http://googleusercontent.com/action_card_content/",
+     "https://googleusercontent.com/action_card_content/"]
+        .iter()
+        .any(|base| (partial && base.starts_with(value))
+            || value.strip_prefix(base).is_some_and(|id| !id.contains(char::is_whitespace)))
+}
+
 fn thought_text(response: &Value) -> String {
     response["modelResponses"][0]["thoughts"]["thoughtSteps"]
         .as_array()
@@ -701,7 +712,7 @@ impl TaskVisible {
         };
         if delta.is_empty()
             || (self.sent.is_empty()
-                && (delta.trim().is_empty()
+                && (action_card(delta, true)
                     || crate::web::chat::is_stock_failure_prefix(delta)))
         {
             return;
@@ -1285,8 +1296,13 @@ pub async fn run_task(
             ));
         }
         if let Some(t) = &state.tx {
-            if !text.is_empty() && !text.starts_with(&state.sent) {
-                let _ = t.send(StreamItem::Text(format!("\n{text}")));
+            // Flush legitimate short answers that were also a possible URL prefix.
+            if !text.trim().is_empty() && !action_card(&text, false) {
+                match text.strip_prefix(&state.sent) {
+                    Some("") => {}
+                    Some(tail) => { let _ = t.send(StreamItem::Text(tail.to_owned())); }
+                    None => { let _ = t.send(StreamItem::Text(format!("\n{text}"))); }
+                }
             }
         }
         let cont = &end["conversationContinuationIdentifiers"];
@@ -1349,15 +1365,14 @@ pub async fn run_task(
     result
 }
 
-pub fn binding_from_reply(
+pub fn save_task_reply(
     key: &str,
     mode: &str,
     reply: &TaskReply,
     account: Option<&str>,
     t3_thread_id: Option<&str>,
-) -> Binding {
-    let _ = key;
-    Binding {
+) -> Result<(), BridgeError> {
+    save_binding(key, Binding {
         conversation_id: reply.cursor.conversation_id.clone(),
         fp_history_version: reply.cursor.fp_history_version.clone(),
         init: TASK_INIT_VERSION,
@@ -1367,7 +1382,15 @@ pub fn binding_from_reply(
         account: account.map(str::to_owned),
         t3_thread_id: t3_thread_id.map(str::to_owned),
         updated_at: crate::account::now_unix(),
+    })?;
+    // Keep the new cursor even when Gemini is waiting for a click. A terminal
+    // client error must not trigger another attempt or penalize this account.
+    if action_card(&reply.text, false) {
+        return Err(BridgeError::InvalidRequest(
+            "Gemini Task is waiting for confirmation in the existing chat. Check Gemini Task Dev permissions before continuing. This Pi turn has ended.".into(),
+        ));
     }
+    Ok(())
 }
 
 /// Binding for a newly started Task conversation whose first turn failed after
@@ -1666,6 +1689,16 @@ mod tests {
         let g = json!({"conversationId":"c_test","requestId":"r_test","phase":"STREAMING","turn":{"response":{
             "modelResponses":[{"thoughts":{"thoughtSteps":[{"thoughtBody":"Plan\n\n"}]},"textResponse":{"text":"Hi"}}]
         }}});
+        let mut card = g.clone();
+        let url = " \n\nhttp://googleusercontent.com/action_card_content/example";
+        for n in 1..=url.len() {
+            card["turn"]["response"]["modelResponses"][0]["textResponse"]["text"] = json!(&url[..n]);
+            state.emit(&card);
+            assert!(state.sent.is_empty());
+        }
+        assert!(action_card(url, false));
+        assert!(!action_card("https://", false));
+        assert!(!action_card("https://example.org", true));
         state.emit(&g);
         assert_eq!(state.thought, "Plan");
         assert_eq!(state.sent, "Hi");
