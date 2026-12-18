@@ -1,34 +1,29 @@
-# Gemini Web Task: unified bridge + Dev MCP
+# Gemini Web Task для Pi и T3
 
-Один репозиторий для связки **Pi → Gemini Web Task → локальные инструменты**:
-
-- **`bridge/`** — Rust-мост `gemini-unified-bridge`: OpenAI-совместимый `http://127.0.0.1:8082/v1`
-  поверх Gemini Web (режим Task/`Remy`, модели `gemini-task-hydrogen|neon|carbon`).
-  Исходящий трафик к Gemini идёт через `GEMINI_BRIDGE_PROXY` (US HTTP-прокси).
-- **`mcp/`** — Python MCP Dev-шлюз (`dev_gateway.py`, `dev_mcp.py`, `dev_jobs.py`, `dev_skills.py`,
-  `dev_events.py`) для приложения `@Gemini Task Dev`: `list/read/grep/write/edit/bash`, `skill_*`,
-  `job_*`, `agent_start`. Здесь же синтетический `probe.py` и legacy `server.py`.
-- **`deploy/`** — user-systemd юниты, шаблон `bridge.env`, установщик `install.sh`, пример CF-туннеля.
-
-Схема:
+Одна сессия Pi продолжает один чат Gemini Task (Remy). Gemini хранит контекст,
+а Pi выполняет разрешённые вызовы инструментов. Результат возвращается в тот же ход Task.
 
 ```text
- Pi (OpenAI API client) ──> 127.0.0.1:8082 gemini-unified-bridge ──(US HTTP proxy)──> Gemini Web Task
-                                                                                         │
-                                                       @Gemini Task Dev MCP calls       ▼
- local files / bash <── host-network Dev gateway 127.0.0.1:8767 <── cloudflared tunnel <─┘
+Pi / T3  ←── OpenAI API ──→  Rust bridge  ←──→  Gemini Task
+                                 ↕                  │
+                              Dev MCP  ←── HTTPS / OAuth
 ```
 
-Dev gateway работает **на хостовой сети** (видит `127.0.0.1` и локальные сервисы), а US-egress
-применяется только к запросам моста в Gemini Web (`GEMINI_BRIDGE_PROXY`), поэтому изоляция
-отдельного netns для MCP не нужна.
+- [Rust-мост](bridge/) принимает запросы на `http://127.0.0.1:8082/v1`. Он поддерживает
+  `gemini-task-hydrogen`, `gemini-task-neon` и `gemini-task-carbon`.
+- [Dev MCP](mcp/) передаёт каталог и вызовы Pi через `pi_tools` и `pi_call`.
+  Для самостоятельных задач доступны файлы, Bash, навыки и фоновые процессы.
+- [Развёртывание](deploy/) включает пользовательские службы systemd и Cloudflare Tunnel.
+  Шлюз слушает `127.0.0.1:8767` в сети хоста. Прямые подключения моста используют
+  `GEMINI_BRIDGE_PROXY`. [Изолированные профили](bridge/docs/gemini-task.md#профили-task)
+  используют собственные маршруты.
 
-Если Task-ход запущен из T3 Code, bridge привязывает его к исходному T3-треду (через loopback
-клиент Pi и его T3 env) и передаёт контекст в память Dev gateway по Unix-сокету; Dev MCP отдаёт
-ограниченные T3-инструменты: `orchestrator_capabilities`, `t3_thread_read`, `t3_queue`,
-`delegate_task`, `task_status`, `task_wait`. Токены и endpoint не пишутся на диск и не попадают
-модели; чужие треды/проекты/окружения и рекурсия запрещены, привязки чатов ограничены
-`t3_thread_id`, `delegate_task` и `agent_start` дедуплицируются при resume.
+При запуске из T3 Code мост привязывает чат к исходному треду по `t3_thread_id`
+и передаёт контекст в память Dev MCP через локальный Unix-сокет. Шлюз предоставляет
+`orchestrator_capabilities`, `t3_thread_read`, `t3_queue`, `delegate_task`, `task_status`
+и `task_wait` в пределах разрешённого контекста T3. При возобновлении хода он
+проверяет повторы `delegate_task` и `agent_start`. Токены T3 остаются в памяти
+и не попадают в запрос модели.
 
 ---
 
@@ -53,8 +48,9 @@ Dev gateway работает **на хостовой сети** (видит `127
      при `true` в промпт кладётся `instructions_from_system(system) + "\n\n[User message]\n" + prompt`
      (и `cursor` только если привязка уже была). После ответа сохраняется привязка
      `{conversation_id, fp_history_version, init, mode, actual, effort}`.
-   - **Последующие ходы (`-c`, тот же чат):** `include_init = false`, в Gemini уходит только текст
-     новой реплики — контекст и правила живут в чате Gemini Task. Привязка хранится в
+   - **Последующие ходы (`-c`, тот же чат).** При `include_init = false` мост передаёт новую
+     реплику, идентификатор хода и применимые правила вызова инструментов.
+     История и проектные инструкции остаются в чате Gemini Task. Привязка хранится в
      `~/.local/state/gemini-unified-bridge/task-sessions.json`.
    - **Если `task_id`/привязка сброшена** (новый ключ сессии, очистка/удаление файла привязки,
      новый `prompt_cache_key`/`session_id`/`x-session-affinity`): `load_binding` вернёт `None` →
@@ -62,7 +58,7 @@ Dev gateway работает **на хостовой сети** (видит `127
      инструкции переотправляются в существующий чат.
    - Ключ сессии выбирается так: `session_id` → `x-session-affinity` → `prompt_cache_key` →
      fallback-хэш от `system + first_user`.
-   - Если в Gemini чат-конversation истёк/удалён на стороне Google, мост вернёт ошибку продолжения
+   - Если в Gemini чат истёк/удалён на стороне Google, мост вернёт ошибку продолжения
      и **не** сотрёт привязку сам: удалите запись из `task-sessions.json` (или начните новую
      сессию) — следующий запрос создаст новый чат с повторной отправкой правил.
    - Длинный ход, разбитый Google на сегменты `RESUMABLE`, мост продолжает автоматически (до 64
@@ -81,10 +77,12 @@ Dev gateway работает **на хостовой сети** (видит `127
 
 - Linux x86_64 с **user systemd** (сервисы работают от обычного пользователя).
 - Rust **1.85+**, `cargo`, C++20-компилятор (`g++`), `libstdc++`.
-- Python **3.11+**, `cloudflared` **2026.12+** (в `/usr/bin/cloudflared`), `ss` (`iproute2`),
-  `libsecret-tools` (`secret-tool`) для чтения OAuth-токена из keyring Chrome.
+- Python **3.11+** с пакетами `jsonschema` и `referencing` для `/usr/bin/python3`,
+  `cloudflared` **2026.12+** (в `/usr/bin/cloudflared`), `ss` (`iproute2`),
+  `libsecret-tools` (`secret-tool`) для доступа к keyring Chrome в прямом режиме.
+- `jq` для диагностических команд.
 - Chrome/Chromium-профиль с выполненным входом в Google-аккаунт(ы) Gemini Web.
-- US HTTP(S)-прокси для `GEMINI_BRIDGE_PROXY` (мост собран с `reqwest` без `socks` —
+- HTTP(S)-прокси для прямого подключения через `GEMINI_BRIDGE_PROXY` (мост собран с `reqwest` без `socks` —
   используйте `http://host:port`).
 - Статический **SpiderMonkey** (заголовки + `lib/libjs_static.a`): положить в
   `bridge/vendor/spidermonkey/` (каталог в `.gitignore`) или задать `SPIDERMONKEY_DIR`.
@@ -98,7 +96,7 @@ Dev gateway работает **на хостовой сети** (видит `127
 ### 1. Репозиторий
 
 ```bash
-git clone <REPO_URL> ~/Projects/services/gemini-web-task   # или скопировать каталог
+git clone https://github.com/bigidulka/gemini-web-task.git ~/Projects/services/gemini-web-task
 cd ~/Projects/services/gemini-web-task
 ```
 
@@ -121,16 +119,16 @@ cd ..
 
 ```bash
 mkdir -p ~/.config/gemini-unified-bridge
-cp deploy/bridge.env.example ~/.config/gemini-unified-bridge/bridge.env
+cp -n deploy/bridge.env.example ~/.config/gemini-unified-bridge/bridge.env
 chmod 600 ~/.config/gemini-unified-bridge/bridge.env
 $EDITOR ~/.config/gemini-unified-bridge/bridge.env
 ```
 
-Заполните `GEMINI_BRIDGE_ACCOUNTS` (через запятую), `GEMINI_BRIDGE_CHROME_PROFILE`
-(профиль Chrome с входом в эти аккаунты) и `GEMINI_BRIDGE_PROXY` (US HTTP-прокси).
-`GEMINI_BRIDGE_BACKEND=web` и `GEMINI_BRIDGE_WEB_ENGINE=webchannel` нужны для Task-моделей.
-Мост берёт OAuth refresh-token из Chrome (`Web Data` → `token_service`), ключ дешифровки — из
-keyring (`secret-tool`), поэтому Chrome-профиль должен быть доступен пользователю сервиса.
+В `GEMINI_BRIDGE_ACCOUNTS` перечислите аккаунты через запятую. Укажите
+`GEMINI_BRIDGE_BACKEND=web`. Для прямых подключений настройте
+`GEMINI_BRIDGE_CHROME_PROFILE` и `GEMINI_BRIDGE_PROXY`. Для изолированного профиля
+вход остаётся в Proteus. Если все аккаунты изолированы, установите юниты на шаге 4,
+подключите Dev по шагам 5–6 и запустите мост после настройки профилей.
 
 ### 4. Systemd-юниты
 
@@ -138,7 +136,7 @@ keyring (`secret-tool`), поэтому Chrome-профиль должен бы�
 ./deploy/install.sh
 ```
 
-Скрипт подставит `@@REPO@@` в `~/.config/systemd/user/{gemini-unified-bridge,gemini-task-probe}.service`,
+Скрипт запишет путь к проекту в `~/.config/systemd/user/{gemini-unified-bridge,gemini-task-probe}.service`,
 сделает `~/.local/bin/pi-task → <repo>/mcp/pi-task` и выполнит `daemon-reload`.
 
 ```bash
@@ -158,7 +156,8 @@ mkdir -p ~/.config/gemini-task-mcp/dev
 chmod 700 ~/.config/gemini-task-mcp ~/.config/gemini-task-mcp/dev
 touch ~/.config/gemini-task-mcp/dev.enabled
 # токен именованного Cloudflare Tunnel (из dashboard, без пробелов/переносов):
-install -m 600 /dev/null ~/.config/gemini-task-mcp/tunnel.token
+touch ~/.config/gemini-task-mcp/tunnel.token
+chmod 600 ~/.config/gemini-task-mcp/tunnel.token
 $EDITOR ~/.config/gemini-task-mcp/tunnel.token
 mkdir -p ~/Projects/_tmp   # us_probe.py кладёт временные конфиги в ~/Projects/_tmp/gem-task-us
 systemctl --user start gemini-task-probe.service
@@ -168,29 +167,67 @@ systemctl --user status gemini-task-probe.service
 `gemini-task-probe.service` запускает `mcp/cloudflare/us_probe.py`: он поднимает
 `dev_gateway.py serve` на **`127.0.0.1:8767`** (хостовая сеть) и `cloudflared tunnel run` с
 `--token-file ~/.config/gemini-task-mcp/tunnel.token` (протокол `http2`, IPv4 edge).
-В Cloudflare dashboard у именованного туннеля должен быть public hostname (например
-`example.com`) → `http://127.0.0.1:8767`.
+В Cloudflare направьте свой публичный HTTPS-домен на `http://127.0.0.1:8767`.
+Подставьте один и тот же домен в настройки обеих служб.
 
-Если публичный origin отличается от `https://example.com`:
-- добавьте в `gemini-task-probe.service` `Environment=GEMINI_TASK_PUBLIC_ORIGIN=https://<PUBLIC_HOST>`
-  (и перезапустите юнит);
-- для `pi-task`/`run_probe.py` экспортируйте ту же переменную (или задайте в окружении запуска).
+| Где настроить | Значение для примера |
+|---|---|
+| `systemctl --user edit gemini-task-probe.service`, секция `[Service]` | `Environment=GEMINI_TASK_PUBLIC_ORIGIN=https://task.example.com` |
+| `~/.config/gemini-unified-bridge/bridge.env` | `GEMINI_TASK_VERIFIED_URL=https://task.example.com/dev/mcp` |
+
+После изменения настроек перезапустите шлюз. Если мост уже работает,
+перезапустите его между ходами.
+Для запуска `run_probe.py` вручную также экспортируйте `GEMINI_TASK_PUBLIC_ORIGIN`.
 
 ### 6. Подключение коннектора в Gemini
 
-1. В Gemini откройте настройки приложений/коннекторов → добавьте custom MCP app с URL
-   `https://example.com/dev/mcp` (или `https://<PUBLIC_HOST>/dev/mcp`).
-2. Google откроет OAuth-страницу на вашем origin (`/authorize`); на ней показывается pairing
-   fingerprint. На хосте выполните в течение 3 минут:
+1. В настройках коннекторов Gemini добавьте пользовательское приложение с адресом
+   из `GEMINI_TASK_VERIFIED_URL`, включая `/dev/mcp`. Проверьте выбранный аккаунт.
+2. На странице `/authorize` сверьте свой домен и подтвердите показанный отпечаток
+   на машине со шлюзом. После выполнения команды обновите страницу в течение трёх минут.
+
    ```bash
-   python3 mcp/dev_gateway.py approve <pairing-fingerprint>
+   read -r -p "Отпечаток со страницы Dev: " fingerprint
+   python3 mcp/dev_gateway.py approve "$fingerprint"
    ```
-   и обновите страницу. После подтверждения `dev_gateway.py` сохранит отдельный файл разрешения (только хеши).
-3. В карточке приложения `@Gemini Task Dev` выдайте инструментам разрешение «Разрешать всегда»
-   (Dev-инструменты: `list, read, grep, write, edit, bash, skill_list, skill_read, job_start,
-   job_status, job_log, job_stop, agent_start`).
-4. Отозвать доступ / закрыть вход: `python3 mcp/dev_gateway.py revoke`, удалить
-   `~/.config/gemini-task-mcp/dev.enabled` и перезапустить `gemini-task-probe.service`.
+
+3. Сохраните приложение `Gemini Task Dev` в Gemini. **Always allow можно оставить выключенным.**
+   Можно сохранить ручное подтверждение действий. При этом Google может приостановить
+   ход до решения пользователя. Подключайте каждый аккаунт отдельно.
+4. Команда `python3 mcp/dev_gateway.py revoke` отзывает **все** локальные привязки Dev.
+   Чтобы выключить Dev, удалите `~/.config/gemini-task-mcp/dev.enabled` и перезапустите шлюз.
+
+### 6.1. Изолированный профиль для Neon
+
+1. Запустите нужный профиль Proteus в headless-режиме. Проверьте его назначенный
+   маршрут, вход, подписку и доступность Neon. Мост использует Python из
+   `~/Projects/proteus-browser/.venv/bin/python`.
+2. Вне репозитория создайте файл `task-profiles.json` с правами `0600`.
+   Укажите его **абсолютный путь** в `GEMINI_TASK_PROFILES` в `bridge.env`.
+   Замените все демонстрационные значения данными проверенного процесса. Хеш вычисляйте по логину
+   из `GEMINI_BRIDGE_ACCOUNTS` без пробелов по краям и без перевода строки.
+
+```json
+[
+  {
+    "account": "<SHA-256 логина в нижнем регистре, 64 hex-символа>",
+    "profile": "<ID профиля Proteus>",
+    "proxy": "<ID назначенного прокси>",
+    "pid": 12345,
+    "started": "<точное значение started_at из Proteus>"
+  }
+]
+```
+
+3. Запустите мост по шагу 4. Если он уже работает, дождитесь окончания текущих
+   ходов и выполните `systemctl --user restart gemini-unified-bridge.service`.
+   После перезапуска Proteus заново проверьте маршрут, обновите `pid` и `started`
+   и перезапустите мост.
+
+Если в файле есть профили, новые сессии Neon идут только через них. Продолжение
+существующей сессии остаётся на исходном аккаунте. Мост не проверяет подписку
+автоматически. Для пула Ultra добавляйте только профили с подтверждённым тарифом
+и проверяйте фактическую модель ответа.
 
 ### 7. Настройка Pi
 
@@ -204,8 +241,8 @@ systemctl --user status gemini-task-probe.service
       "api": "openai-completions",
       "models": [
         {
-          "id": "gemini-task-hydrogen",
-          "name": "Gemini Task · Hydrogen (Bridge)",
+          "id": "gemini-task-neon",
+          "name": "Gemini Task · Neon (Bridge)",
           "api": "openai-completions",
           "input": ["text"],
           "contextWindow": 131072,
@@ -225,21 +262,21 @@ systemctl --user status gemini-task-probe.service
             "off": "standard", "minimal": null, "low": null,
             "medium": "medium", "high": "extended", "xhigh": null, "max": null
           }
-        },
-        {"id": "gemini-task-neon", "name": "Gemini Task · Neon (Bridge)"},
-        {"id": "gemini-task-carbon", "name": "Gemini Task · Carbon (Bridge)"}
+        }
       ]
     }
   }
 }
 ```
 
-*(поля `gemini-task-neon`/`gemini-task-carbon` — такие же, как у `hydrogen`)*.
+Для Hydrogen или Carbon скопируйте объект модели, заменив `id` и `name`.
+Поля `contextWindow` и `maxTokens` задают лимиты клиента. Они не показывают,
+когда Gemini сжимает контекст.
 
 Запуск (обычный путь, без отдельного расширения):
 
 ```bash
-pi --model gemini-bridge/gemini-task-hydrogen --thinking high
+pi --model gemini-bridge/gemini-task-neon --thinking high
 pi -c    # продолжить тот же чат Gemini Task
 ```
 
@@ -267,28 +304,49 @@ python3 -B tests/test_dev_t3.py
 python3 -B tests/test_dev_gateway.py
 python3 -B tests/test_pi_init.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_mcp_e2e.py   # legacy synthetic server.py
+cd ..
 ```
 
 Тесты используют временные каталоги в `~/Projects/_tmp/gem-task-*`. Rust-тесты:
 
 ```bash
-cd bridge && cargo test --lib
+(cd bridge && cargo test --lib)
 ```
 
-Smoke-проверка в Pi: запустите `pi --model gemini-bridge/gemini-task-hydrogen`, попросите
-`list` / `read` файл в текущем проекте; затем прервите ход (Ctrl+C) и `pi -c` — должен
-продолжиться тот же чат Gemini Task без повторной отправки правил.
+### Проверка реального ответа
+
+```bash
+curl -fsS http://127.0.0.1:8082/health |
+  jq '.accounts[] | {task_profile, ready, needs_reauth, inflight}'
+```
+
+Для изолированного слота ожидаются `task_profile=true`, `ready=true` и
+`needs_reauth=false`. Общий статус `ok` возможен, даже если доступен лишь один слот.
+
+Запустите Pi с Neon из шага 7. Попросите вызвать только `pi_tools` и назвать один
+доступный инструмент. Завершите Pi, выполните `pi -c` из того же каталога и попросите
+повторить имя без инструментов. Сверьте оба ответа и запись сессии по её ID.
+
+```bash
+jq --arg id '<ID сессии Pi>' '.[$id] | {mode, actual, effort}' \
+  ~/.local/state/gemini-unified-bridge/task-sessions.json
+```
+
+`mode` отражает запрос, а `actual` и `effort` показывают ответ Google.
+Например, для Neon High проверяйте `actual="Neon High"` и `effort="extended"`.
+Само присутствие Neon в `/v1/models` не подтверждает доступ к нему.
 
 ---
 
 ## Безопасность и эксплуатация
 
-- **Секреты не коммитятся**: `bridge.env`, `tunnel.token`, `dev/grant.json`, `task-sessions.json`
+- **Секреты не коммитятся**: `bridge.env`, `tunnel.token`, `dev/grant*.json`,
+  `task-profiles.json`, `task-sessions.json`
   создаются только локально с правами `0600`/`0700`. В репозитории — только `.example`-шаблоны.
-- Dev MCP даёт **полный доступ к файлам и shell от вашего пользователя** (не root; изолированный
-  env, без systemd-прав). Подключайте только собственный Gemini-аккаунт, не публикуйте URL без
-  OAuth-привязки. `/dev/mcp` требует Bearer access token; pairing подтверждается локально
-  (`approve`), `grant.json` хранит только SHA-256.
+- Dev MCP даёт **доступ к файлам и Bash с правами пользователя службы**.
+  Подключайте только собственный Gemini-аккаунт. Для `/dev/mcp` нужен токен OAuth.
+  Подтвердите привязку локально командой `approve`. Для каждой новой привязки шлюз хранит хеши и сроки действия
+  в отдельном файле `dev/grant-*.json`. Старый `dev/grant.json` тоже поддерживается.
 - `Origin` на `/dev/mcp` разрешён только `None` или `https://gemini.google.com`; чужие — `403`.
 - `us_probe.py` запускает gateway на хостовой сети намеренно; если нужна обратная изоляция —
   не используйте `dev.enabled` и остановите `gemini-task-probe.service`.
@@ -301,8 +359,8 @@ Smoke-проверка в Pi: запустите `pi --model gemini-bridge/gemin
 
 | Симптом | Причина / решение |
 |---|---|
-| `accounts[].needs_reauth=true` | Chrome-профиль не залогинен в этот аккаунт: откройте Chrome с `--user-data-dir=<profile>` и войдите заново. |
-| `Gemini Task Dev is disabled or unpaired` | Нет `~/.config/gemini-task-mcp/dev.enabled` или `dev/grant.json` — пройдите шаг 6. |
+| `accounts[].needs_reauth=true` | Проверьте вход в нужный аккаунт. Для Proteus также сверьте маршрут, процесс и состояние Dev. |
+| `Gemini Task Dev is disabled or unpaired` | Старый `run_probe.py` проверяет только `dev/grant.json`. Для новых привязок используйте обычный Pi из шага 7. |
 | `MCP offline. Run systemctl --user start gemini-task-probe.service` | Поднимите юнит probe. |
 | `test endpoint not connected` / `Task connector disabled` | В Gemini не подключено/отключено приложение MCP — проверьте коннектор. |
 | Застрял старый чат Gemini Task | Удалите соответствующую запись в `~/.local/state/gemini-unified-bridge/task-sessions.json` (или новую сессию Pi) — правила уйдут заново. |
