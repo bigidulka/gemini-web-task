@@ -379,18 +379,24 @@ def _load_state():
     path = STATE_PATH
     try:
         info = path.lstat()
+    except FileNotFoundError:
+        data = {}
+    except OSError as exc:
+        raise RuntimeError("T3 state unavailable") from exc
+    else:
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
             or info.st_nlink != 1
             or info.st_mode & 0o077
         ):
-            raise ValueError
-        data = json.loads(path.read_text())
+            raise RuntimeError("T3 state has unsafe permissions")
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise RuntimeError("T3 state is corrupt") from exc
         if not isinstance(data, dict):
-            raise ValueError
-    except (OSError, ValueError, json.JSONDecodeError):
-        data = {}
+            raise RuntimeError("T3 state is corrupt")
     for key in ("tasks", "delegate"):
         if not isinstance(data.get(key), dict):
             data[key] = {}
@@ -416,7 +422,13 @@ def _save_state(state):
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, raw)
+            view = memoryview(raw)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short T3 state write")
+                view = view[written:]
+            os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, STATE_PATH)

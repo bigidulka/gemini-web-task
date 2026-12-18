@@ -37,17 +37,24 @@ def skills(cwd):
 def _load_state():
     try:
         info = STATE_PATH.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_nlink != 1
-            or info.st_mode & 0o077
-        ):
-            return {}
-        data = json.loads(STATE_PATH.read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise RuntimeError("agent_start state unavailable") from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o077
+    ):
+        raise RuntimeError("agent_start state has unsafe permissions")
+    try:
+        data = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("agent_start state is corrupt") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("agent_start state is corrupt")
+    return data
 
 
 def _save_state(state):
@@ -66,7 +73,13 @@ def _save_state(state):
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, raw)
+            view = memoryview(raw)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short agent_start state write")
+                view = view[written:]
+            os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, STATE_PATH)

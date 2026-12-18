@@ -168,6 +168,14 @@ fn write_map(map: &HashMap<String, Binding>) -> Result<(), BridgeError> {
     write().map_err(|e| BridgeError::Internal(format!("task session write: {e}")))
 }
 
+fn preserve_existing_owner(existing: Option<&Binding>, binding: &mut Binding) {
+    if binding.t3_thread_id.is_none() {
+        if let Some(owner) = existing.and_then(|b| b.t3_thread_id.as_ref()) {
+            binding.t3_thread_id = Some(owner.clone());
+        }
+    }
+}
+
 pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> {
     let mut guard = store()
         .lock()
@@ -176,6 +184,7 @@ pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> 
     if binding.updated_at == 0 {
         binding.updated_at = now;
     }
+    preserve_existing_owner(guard.map.get(key), &mut binding);
     guard.map.insert(key.to_owned(), binding);
     prune_bindings(&mut guard.map, now);
     write_map(&guard.map)
@@ -1456,6 +1465,27 @@ mod tests {
             13,
         )
         .is_none());
+    }
+
+    #[test]
+    fn non_t3_save_cannot_erase_t3_owner() {
+        let mut b = Binding {
+            conversation_id: "c_1".into(),
+            fp_history_version: json!("response_committed"),
+            init: TASK_INIT_VERSION,
+            mode: "neon".into(),
+            actual: "Neon".into(),
+            effort: "extended".into(),
+            account: None,
+            t3_thread_id: None,
+            updated_at: 1,
+        };
+        let owner = Binding {
+            t3_thread_id: Some("thread-a".into()),
+            ..b.clone()
+        };
+        preserve_existing_owner(Some(&owner), &mut b);
+        assert_eq!(b.t3_thread_id.as_deref(), Some("thread-a"));
     }
 
     #[test]
