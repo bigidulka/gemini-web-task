@@ -77,11 +77,13 @@ pi -c   # продолжить тот же чат Gemini Task
 ## T3 Code MCP из Task
 
 Если запрос пришёл от Pi-процесса, запущенного T3 Code, bridge находит этого
-клиента по loopback-сокету (`ConnectInfo`), читает его `T3_MCP_URL`,
-`T3_MCP_BEARER_TOKEN`, `T3CODE_THREAD_ID` и `T3_PI_RUNTIME_MODE`, проверяет
-loopback-endpoint и пишет приватный `~/.local/state/gemini-task-mcp/events/<turn>.t3.json`
-(mode `0600`) на время хода; после хода файл удаляется. Токены и endpoint не
-попадают в промпт, Dev MCP-события и ответы модели.
+клиента по точному loopback-сокету (`ConnectInfo` + `/proc/net/tcp` + fd inode),
+читает его `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, `T3CODE_THREAD_ID` и
+`T3_PI_RUNTIME_MODE`, проверяет loopback-endpoint и отправляет контекст в память
+Dev gateway по Unix-сокету `~/.local/state/gemini-task-mcp/bridge-control.sock`
+(peer credentials сверяются с MainPID моста). Токен **не пишется на диск**, не
+попадает в промпт, Dev MCP-события и ответы модели; после хода контекст удаляется
+из памяти.
 
 Dev MCP отдаёт модели ограниченный набор T3-инструментов:
 `orchestrator_capabilities`, `t3_thread_read`, `t3_queue` (только `list`/`read`),
@@ -91,7 +93,10 @@ Dev MCP отдаёт модели ограниченный набор T3-инс�
 `full-access` у исходного треда. Повторный вызов `delegate_task` с тем же
 `clientRequestId`/аргументами при resume возвращает сохранённый результат и не
 создаёт второго T3-ребёнка. `agent_start` остаётся локальным Dev MCP-джобом и
-не считается T3-сабом.
+не считается T3-сабом; T3-дочерние ходы получают `turn_id` с префиксом `c`, а
+повторный `agent_start` с теми же аргументами не запускает второго ребёнка даже
+после вытеснения job из памяти. Привязки Gemini-чатов дополнительно ограничены
+`t3_thread_id`, чтобы треды с совпавшим session key не делили историю.
 
 ## Остановка (abort)
 

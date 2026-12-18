@@ -112,7 +112,10 @@ fn parse_proc_addr(raw: &str) -> Option<(u32, u16)> {
     Some((ip, port))
 }
 
-fn parse_tcp_inode(table: &str, peer_port: u16, server_port: u16) -> Option<u64> {
+fn parse_tcp_inode(table: &str, peer: SocketAddr, server_port: u16) -> Option<u64> {
+    let std::net::IpAddr::V4(peer_ip) = peer.ip() else {
+        return None;
+    };
     let mut found = None;
     for line in table.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -127,10 +130,10 @@ fn parse_tcp_inode(table: &str, peer_port: u16, server_port: u16) -> Option<u64>
         };
         let remote = std::net::Ipv4Addr::from(remote_ip.to_le_bytes());
         let local = std::net::Ipv4Addr::from(local_ip.to_le_bytes());
-        if local_port == peer_port
+        if local_port == peer.port()
             && remote_port == server_port
+            && local == peer_ip
             && remote.is_loopback()
-            && local.is_loopback()
         {
             if let Ok(inode) = fields[9].parse::<u64>() {
                 if inode > 0 {
@@ -207,7 +210,7 @@ fn discover_in(
     if !peer.ip().is_loopback() {
         return None;
     }
-    let inode = parse_tcp_inode(tcp_table, peer.port(), server_port)?;
+    let inode = parse_tcp_inode(tcp_table, peer, server_port)?;
     let pid = find_pi_pid_for_inode(inode, proc_root)?;
     read_proc_source(pid, proc_root)
 }
@@ -269,7 +272,11 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n  0: 0100007F:8B68 0100007F:1F5A 01 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 0 0 0 0\n  1: 0100007F:8B69 0100007F:1F5A 06 00000000:00000000 00:00000000 00000000  1000        0 12346 1 0 0 0 0 0\n";
         // server side is 8082 (0x1F92); use matching remote port for client row
         let table = table.replace("1F5A", "1F92");
-        assert_eq!(parse_tcp_inode(&table, 0x8B68, 0x1F92), Some(12345));
-        assert_eq!(parse_tcp_inode(&table, 0x9999, 0x1F92), None);
+        let peer: SocketAddr = "127.0.0.1:35688".parse().unwrap();
+        assert_eq!(parse_tcp_inode(&table, peer, 0x1F92), Some(12345));
+        let wrong_ip: SocketAddr = "127.0.0.2:35688".parse().unwrap();
+        assert_eq!(parse_tcp_inode(&table, wrong_ip, 0x1F92), None);
+        let wrong_port: SocketAddr = "127.0.0.1:35689".parse().unwrap();
+        assert_eq!(parse_tcp_inode(&table, wrong_port, 0x1F92), None);
     }
 }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -54,9 +54,13 @@ pub fn parse_effort(raw: Option<&str>) -> &'static str {
     }
 }
 
-pub fn new_turn_id() -> String {
+pub fn new_turn_id_with_prefix(prefix: char) -> String {
     let hex = format!("{:032x}", rand::random::<u128>());
-    format!("a{}", &hex[..31])
+    format!("{prefix}{}", &hex[..31])
+}
+
+pub fn new_turn_id() -> String {
+    new_turn_id_with_prefix('a')
 }
 
 pub fn verified_url() -> String {
@@ -84,6 +88,8 @@ pub struct Binding {
     pub effort: String,
     #[serde(default)]
     pub account: Option<String>,
+    #[serde(default)]
+    pub t3_thread_id: Option<String>,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -169,6 +175,23 @@ pub fn save_binding(key: &str, mut binding: Binding) -> Result<(), BridgeError> 
         std::fs::rename(&tmp, &path)
     };
     write().map_err(|e| BridgeError::Internal(format!("task session write: {e}")))
+}
+
+pub fn binding_key_for(key: &str, t3_thread_id: Option<&str>) -> String {
+    match t3_thread_id {
+        Some(thread) => format!("{key}@t3:{thread}"),
+        None => key.to_owned(),
+    }
+}
+
+/// A legacy binding without an owner can be claimed once; an owned binding is
+/// valid only for the same T3 thread (and never for a non-T3 session).
+pub fn binding_owned_by(binding: &Binding, t3_thread_id: Option<&str>) -> bool {
+    match (&binding.t3_thread_id, t3_thread_id) {
+        (Some(owner), Some(current)) => owner == current,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 pub fn session_fingerprint(key: &str) -> u64 {
@@ -665,45 +688,76 @@ impl Drop for DevEvents {
     }
 }
 
-struct T3TurnContext {
+fn control_socket_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/state/gemini-task-mcp/bridge-control.sock")
+}
+
+/// Registers the T3 source in the Dev gateway's memory over a peer-credential
+/// checked Unix socket. The bearer token never touches the filesystem or prompt.
+struct T3Registration {
+    turn_id: String,
     path: PathBuf,
 }
 
-impl T3TurnContext {
-    fn write(turn_id: &str, source: &crate::t3_context::T3Source) -> Result<Self, BridgeError> {
-        let dir = events_dir();
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir);
-        let path = dir.join(format!("{turn_id}.t3.json"));
-        let data = serde_json::to_vec(&json!({
-            "url": source.url,
-            "token": source.token,
-            "thread_id": source.thread_id,
-            "runtime_mode": source.runtime_mode,
-        }))
-        .map_err(|e| BridgeError::Internal(format!("T3 context serialize: {e}")))?;
-        let written = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            f.write_all(&data)?;
-            Ok(())
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&path);
-            return Err(BridgeError::Internal(format!("T3 context write: {e}")));
+impl T3Registration {
+    fn send(path: &PathBuf, payload: &Value, await_reply: bool) -> Result<(), BridgeError> {
+        use std::io::{BufRead, BufReader};
+        let mut stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| BridgeError::Internal(format!("T3 control connect: {e}")))?;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = serde_json::to_vec(payload)
+            .map_err(|e| BridgeError::Internal(format!("T3 control encode: {e}")))?;
+        raw.push(b'\n');
+        stream
+            .write_all(&raw)
+            .map_err(|e| BridgeError::Internal(format!("T3 control write: {e}")))?;
+        if await_reply {
+            let _ = stream.flush();
+            let mut line = String::new();
+            BufReader::new(stream)
+                .read_line(&mut line)
+                .map_err(|e| BridgeError::Internal(format!("T3 control read: {e}")))?;
+            let reply: Value = serde_json::from_str(line.trim())
+                .map_err(|_| BridgeError::Internal("T3 control reply invalid".into()))?;
+            if reply["ok"] != true {
+                return Err(BridgeError::Internal("T3 control rejected".into()));
+            }
         }
-        Ok(Self { path })
+        Ok(())
+    }
+
+    fn register(turn_id: &str, source: &crate::t3_context::T3Source) -> Result<Self, BridgeError> {
+        let path = control_socket_path();
+        Self::send(
+            &path,
+            &json!({
+                "action": "register",
+                "turn_id": turn_id,
+                "url": source.url,
+                "token": source.token,
+                "thread_id": source.thread_id,
+                "runtime_mode": source.runtime_mode,
+            }),
+            true,
+        )?;
+        Ok(Self {
+            turn_id: turn_id.to_owned(),
+            path,
+        })
     }
 }
 
-impl Drop for T3TurnContext {
+impl Drop for T3Registration {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let payload = json!({"action": "unregister", "turn_id": self.turn_id});
+        if let Ok(mut raw) = serde_json::to_vec(&payload) {
+            raw.push(b'\n');
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.path) {
+                let _ = stream.write_all(&raw);
+            }
+        }
     }
 }
 
@@ -738,10 +792,14 @@ pub async fn run_task(
     let session = web.session();
     let servers = session.custom_mcp_servers().await?;
     let app = app_mention(&servers, &turn.app_url)?;
-    let turn_id = new_turn_id();
-    let _t3_context = match &turn.t3 {
-        Some(source) => match T3TurnContext::write(&turn_id, source) {
-            Ok(context) => Some(context),
+    let t3_child = turn
+        .t3
+        .as_ref()
+        .is_some_and(|s| s.thread_id.starts_with("thread:delegated-task:"));
+    let turn_id = new_turn_id_with_prefix(if t3_child { 'c' } else { 'a' });
+    let _t3_registration = match &turn.t3 {
+        Some(source) => match T3Registration::register(&turn_id, source) {
+            Ok(registration) => Some(registration),
             Err(e) => {
                 tracing::warn!(error = %e, "T3 turn context unavailable");
                 None
@@ -1002,6 +1060,7 @@ pub fn binding_from_reply(
     mode: &str,
     reply: &TaskReply,
     account: Option<&str>,
+    t3_thread_id: Option<&str>,
 ) -> Binding {
     let _ = key;
     Binding {
@@ -1012,6 +1071,7 @@ pub fn binding_from_reply(
         actual: reply.model.clone(),
         effort: reply.effort_used.clone(),
         account: account.map(str::to_owned),
+        t3_thread_id: t3_thread_id.map(str::to_owned),
         updated_at: crate::account::now_unix(),
     }
 }
@@ -1019,7 +1079,12 @@ pub fn binding_from_reply(
 /// Binding for a newly started Task conversation whose first turn failed after
 /// Gemini had already created the chat. Persisting the cursor keeps the next Pi
 /// message in that same chat instead of opening a duplicate conversation.
-pub fn provisional_binding(mode: &str, cursor: Cursor, account: Option<&str>) -> Binding {
+pub fn provisional_binding(
+    mode: &str,
+    cursor: Cursor,
+    account: Option<&str>,
+    t3_thread_id: Option<&str>,
+) -> Binding {
     Binding {
         conversation_id: cursor.conversation_id,
         fp_history_version: cursor.fp_history_version,
@@ -1028,6 +1093,7 @@ pub fn provisional_binding(mode: &str, cursor: Cursor, account: Option<&str>) ->
         actual: String::new(),
         effort: String::new(),
         account: account.map(str::to_owned),
+        t3_thread_id: t3_thread_id.map(str::to_owned),
         updated_at: crate::account::now_unix(),
     }
 }
@@ -1119,6 +1185,7 @@ mod tests {
             actual: "4 Hydrogen".into(),
             effort: "standard".into(),
             account: Some("u@example.com".into()),
+            t3_thread_id: None,
             updated_at: ts,
         };
         let now = 2_000_000_000;
@@ -1253,13 +1320,49 @@ mod tests {
             conversation_id: "c_failed".into(),
             fp_history_version: json!("response_committed"),
         };
-        let b = provisional_binding("neon", cursor, Some("user@example.com"));
+        let b = provisional_binding("neon", cursor, Some("user@example.com"), Some("t3-thread"));
+        assert_eq!(b.t3_thread_id.as_deref(), Some("t3-thread"));
         assert_eq!(b.conversation_id, "c_failed");
         assert_eq!(b.fp_history_version, json!("response_committed"));
         assert_eq!(b.init, init_version());
         assert_eq!(b.mode, "neon");
         assert_eq!(b.account.as_deref(), Some("user@example.com"));
         assert!(b.updated_at > 0);
+    }
+
+    #[test]
+    fn delegated_child_turns_use_c_prefix() {
+        assert!(new_turn_id().starts_with('a'));
+        assert_eq!(new_turn_id().len(), 32);
+        assert!(new_turn_id_with_prefix('c').starts_with('c'));
+        assert_eq!(new_turn_id_with_prefix('c').len(), 32);
+    }
+
+    #[test]
+    fn t3_thread_scopes_bindings_and_rejects_legacy_mismatches() {
+        assert_eq!(binding_key_for("session", None), "session");
+        assert_eq!(binding_key_for("session", Some("t1")), "session@t3:t1");
+        assert_ne!(
+            binding_key_for("session", Some("t1")),
+            binding_key_for("session", Some("t2"))
+        );
+        let mut legacy = Binding {
+            conversation_id: "c_1".into(),
+            fp_history_version: json!("response_committed"),
+            init: TASK_INIT_VERSION,
+            mode: "neon".into(),
+            actual: "Neon".into(),
+            effort: "extended".into(),
+            account: None,
+            t3_thread_id: None,
+            updated_at: 1,
+        };
+        assert!(binding_owned_by(&legacy, Some("t1")));
+        assert!(binding_owned_by(&legacy, None));
+        legacy.t3_thread_id = Some("t1".into());
+        assert!(binding_owned_by(&legacy, Some("t1")));
+        assert!(!binding_owned_by(&legacy, Some("t2")));
+        assert!(!binding_owned_by(&legacy, None));
     }
 
     #[test]

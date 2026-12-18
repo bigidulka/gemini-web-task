@@ -1895,12 +1895,14 @@ fn persist_provisional_task_binding(
     key: &str,
     mode: &str,
     account: &str,
+    t3_thread_id: Option<&str>,
     observed: &Mutex<Option<crate::web::task::Cursor>>,
 ) {
     let Some(cursor) = observed.lock().ok().and_then(|slot| slot.clone()) else {
         return;
     };
-    let binding = crate::web::task::provisional_binding(mode, cursor, Some(account));
+    let binding =
+        crate::web::task::provisional_binding(mode, cursor, Some(account), t3_thread_id);
     let conversation_id = binding.conversation_id.clone();
     match crate::web::task::save_binding(key, binding) {
         Ok(()) => tracing::info!(
@@ -1948,13 +1950,25 @@ async fn task_chat_completions(
             "Gemini Task requires a non-empty user message".into(),
         ));
     }
+    let listen_port = state.listen_port;
+    let t3_source = tokio::task::spawn_blocking(move || {
+        crate::t3_context::discover(peer, listen_port)
+    })
+    .await
+    .ok()
+    .flatten();
+    if t3_source.is_some() {
+        info!("T3 MCP context attached to Task turn");
+    }
+    let t3_thread_id = t3_source.as_ref().map(|s| s.thread_id.clone());
     let key = task_session_key(
         headers,
         body.prompt_cache_key.as_deref(),
         &system,
         &first_user,
     );
-    let fp = crate::web::task::session_fingerprint(&key);
+    let binding_key = crate::web::task::binding_key_for(&key, t3_thread_id.as_deref());
+    let fp = crate::web::task::session_fingerprint(&binding_key);
     let model_key = cooldown_model_key(&body.model);
     let lease = match state
         .pool
@@ -1965,11 +1979,25 @@ async fn task_chat_completions(
         Err(e) => return error_response(&e),
     };
     let account_email = lease.email().to_owned();
-    let binding = crate::web::task::load_binding(&key).filter(|b| {
+    let account_matches = |b: &crate::web::task::Binding| {
         b.account
             .as_deref()
             .is_none_or(|owner| owner == account_email)
-    });
+    };
+    let mut binding = crate::web::task::load_binding(&binding_key)
+        .filter(|b| account_matches(b) && crate::web::task::binding_owned_by(b, t3_thread_id.as_deref()));
+    if binding.is_none() && t3_thread_id.is_some() {
+        if let Some(mut legacy) = crate::web::task::load_binding(&key).filter(|b| {
+            account_matches(b)
+                && crate::web::task::binding_owned_by(b, t3_thread_id.as_deref())
+        }) {
+            if legacy.t3_thread_id.is_none() {
+                legacy.t3_thread_id = t3_thread_id.clone();
+                let _ = crate::web::task::save_binding(&key, legacy.clone());
+            }
+            binding = Some(legacy);
+        }
+    }
     let started_new_conversation = binding.is_none();
     let include_init = binding
         .as_ref()
@@ -1996,16 +2024,6 @@ async fn task_chat_completions(
         ),
         (false, _) => prompt.to_owned(),
     };
-    let listen_port = state.listen_port;
-    let t3_source = tokio::task::spawn_blocking(move || {
-        crate::t3_context::discover(peer, listen_port)
-    })
-    .await
-    .ok()
-    .flatten();
-    if t3_source.is_some() {
-        info!("T3 MCP context attached to Task turn");
-    }
     let turn = crate::web::task::TaskTurn {
         prompt: full_prompt,
         mode: mode.to_owned(),
@@ -2043,9 +2061,14 @@ async fn task_chat_completions(
         .await;
         return match result {
             Ok(reply) => {
-                let binding =
-                    crate::web::task::binding_from_reply(&key, mode, &reply, Some(&account_email));
-                if let Err(e) = crate::web::task::save_binding(&key, binding) {
+                let binding = crate::web::task::binding_from_reply(
+                    &binding_key,
+                    mode,
+                    &reply,
+                    Some(&account_email),
+                    t3_thread_id.as_deref(),
+                );
+                if let Err(e) = crate::web::task::save_binding(&binding_key, binding) {
                     lease.release(Some(&e));
                     return error_response(&e);
                 }
@@ -2067,7 +2090,13 @@ async fn task_chat_completions(
             }
             Err(e) => {
                 if started_new_conversation {
-                    persist_provisional_task_binding(&key, mode, &account_email, &observed);
+                    persist_provisional_task_binding(
+                        &binding_key,
+                        mode,
+                        &account_email,
+                        t3_thread_id.as_deref(),
+                        &observed,
+                    );
                 }
                 lease.release(Some(&e));
                 error_response(&e)
@@ -2084,9 +2113,10 @@ async fn task_chat_completions(
         "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}],
     }))));
     let (itx, mut irx) = tokio::sync::mpsc::unbounded_channel::<crate::web::StreamItem>();
-    let driver_key = key.clone();
+    let driver_key = binding_key.clone();
     let driver_mode = mode.to_owned();
     let driver_account = account_email;
+    let driver_t3_thread = t3_thread_id.clone();
     let driver_cancel = cancel.clone();
     let driver_observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
     let driver_new_conversation = started_new_conversation;
@@ -2107,6 +2137,7 @@ async fn task_chat_completions(
                     &driver_mode,
                     &reply,
                     Some(&driver_account),
+                    driver_t3_thread.as_deref(),
                 );
                 match crate::web::task::save_binding(&driver_key, binding) {
                     Ok(()) => {
@@ -2129,6 +2160,7 @@ async fn task_chat_completions(
                         &driver_key,
                         &driver_mode,
                         &driver_account,
+                        driver_t3_thread.as_deref(),
                         &driver_observed,
                     );
                 }
