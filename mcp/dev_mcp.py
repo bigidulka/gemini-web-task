@@ -23,6 +23,7 @@ from tempfile import NamedTemporaryFile
 import dev_events
 import dev_jobs
 import dev_skills
+import dev_t3
 from probe import ProbeHandler
 
 MAX_OUTPUT = 64 * 1024
@@ -97,6 +98,7 @@ TOOLS = [
         ("task", "cwd", "turn_id"),
     ),
     *dev_jobs.TOOLS,
+    *dev_t3.TOOLS,
 ]
 for definition in TOOLS:
     definition["inputSchema"]["properties"]["turn_id"] = {
@@ -225,6 +227,15 @@ def call_tool(name: str, arguments: dict, *, cwd: Path) -> dict:
                     or v > field.get("maximum", 2**31 - 1)
                 ):
                     raise ValueError(f"Invalid {key}")
+            elif field["type"] == "boolean":
+                if type(v) is not bool:
+                    raise ValueError(f"Invalid {key}")
+            elif field["type"] == "object":
+                if not isinstance(v, dict):
+                    raise ValueError(f"Invalid {key}")
+            elif field["type"] == "array":
+                if not isinstance(v, list):
+                    raise ValueError(f"Invalid {key}")
             elif not isinstance(v, str) or "\0" in v:
                 raise ValueError(f"Invalid {key}")
         if (turn_id := arguments.get("turn_id")) and dev_events.cancelled(turn_id):
@@ -235,7 +246,9 @@ def call_tool(name: str, arguments: dict, *, cwd: Path) -> dict:
         path = (root / Path(arguments.get("path", ".")).expanduser()).resolve()
         error = False
         prefix = ""
-        if name.startswith("job_"):
+        if name in dev_t3.NAMES:
+            data = dev_t3.call(name, arguments, root).encode()
+        elif name.startswith("job_"):
             data = dev_jobs.call(name, arguments, root).encode()
         elif name in {"skill_list", "skill_read", "agent_start"}:
             data = dev_skills.call(name, arguments, root).encode()
@@ -322,7 +335,7 @@ class DevHandler(ProbeHandler):
                 "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "gemini-task-dev", "version": "1.0.0"},
-                "instructions": "Local development on the user's PC. Pass the project's absolute cwd. No shell state persists between calls.",
+                "instructions": "Local development on the user's PC. Pass the project's absolute cwd and turn_id. No shell state persists between calls. T3 tools work only when the turn came from a T3-launched Pi thread and stay scoped to that source thread.",
             }
         elif method == "ping":
             result = {}

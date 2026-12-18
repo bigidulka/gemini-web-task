@@ -6,7 +6,7 @@ use crate::studio::StudioClient;
 use crate::web::quota::{AccountQuota, SignatureCache, QUOTA_CACHE_TTL_SECS};
 use crate::web::StreamItem;
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -110,6 +110,7 @@ struct AppState {
     pool: Arc<Pool>,
     api_key: Option<String>,
     only_models: Vec<String>,
+    listen_port: u16,
 }
 
 /// Per-account concurrency cap. The web app punishes parallel load, and a spike
@@ -1011,6 +1012,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<()> {
         pool,
         api_key: options.api_key,
         only_models: options.only_models,
+        listen_port: options.port,
     });
 
     let app = Router::new()
@@ -1025,7 +1027,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{}:{}", options.host, options.port).parse()?;
     info!("serving OpenAI-compatible API on {addr}");
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -1313,6 +1315,7 @@ struct ChatToolCallFunction {
 
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(body): Json<ChatRequest>,
 ) -> Response {
@@ -1328,7 +1331,7 @@ async fn chat_completions(
     }
 
     if crate::web::task::task_mode(&body.model).is_some() {
-        return task_chat_completions(state, &headers, body).await;
+        return task_chat_completions(state, &headers, body, peer).await;
     }
 
     let (system, messages) = match parse_messages(&body.messages, state.pool.backend) {
@@ -1916,6 +1919,7 @@ async fn task_chat_completions(
     state: Arc<AppState>,
     headers: &axum::http::HeaderMap,
     body: ChatRequest,
+    peer: SocketAddr,
 ) -> Response {
     let Some(mode) = crate::web::task::task_mode(&body.model) else {
         return error_response(&BridgeError::ModelNotFound(body.model));
@@ -1992,6 +1996,16 @@ async fn task_chat_completions(
         ),
         (false, _) => prompt.to_owned(),
     };
+    let listen_port = state.listen_port;
+    let t3_source = tokio::task::spawn_blocking(move || {
+        crate::t3_context::discover(peer, listen_port)
+    })
+    .await
+    .ok()
+    .flatten();
+    if t3_source.is_some() {
+        info!("T3 MCP context attached to Task turn");
+    }
     let turn = crate::web::task::TaskTurn {
         prompt: full_prompt,
         mode: mode.to_owned(),
@@ -2001,6 +2015,7 @@ async fn task_chat_completions(
             fp_history_version: b.fp_history_version.clone(),
         }),
         app_url: crate::web::task::verified_url(),
+        t3: t3_source,
     };
     let client = lease.client();
     let web = match client.as_ref() {
