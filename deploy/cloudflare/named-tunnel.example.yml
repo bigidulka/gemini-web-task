@@ -1,0 +1,14 @@
+# Optional named-tunnel ingress example (token-based tunnel created in CF dashboard).
+# Fill placeholders locally; never commit credentials or real tokens.
+tunnel: <TUNNEL_UUID>
+credentials-file: ~/.config/cloudflared/<TUNNEL_UUID>.json
+protocol: http2
+
+ingress:
+  - hostname: <PUBLIC_HOST>
+    service: http://127.0.0.1:8767
+    originRequest:
+      connectTimeout: 10s
+      tlsTimeout: 10s
+      noHappyEyeballs: true
+  - service: http_status:404

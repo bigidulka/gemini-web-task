@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Install/refresh user systemd units and the pi-task launcher for this repo.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+BIN_DIR="$HOME/.local/bin"
+
+mkdir -p "$UNIT_DIR" "$BIN_DIR"
+for unit in gemini-unified-bridge.service gemini-task-probe.service; do
+  sed "s|@@REPO@@|$REPO|g" "$REPO/deploy/systemd/$unit" > "$UNIT_DIR/$unit"
+  chmod 644 "$UNIT_DIR/$unit"
+  echo "installed $UNIT_DIR/$unit"
+done
+ln -sfn "$REPO/mcp/pi-task" "$BIN_DIR/pi-task"
+echo "installed $BIN_DIR/pi-task -> $REPO/mcp/pi-task"
+systemctl --user daemon-reload || true
+
+cat <<MSG
+
+Дальше:
+  1. cp "$REPO/deploy/bridge.env.example" ~/.config/gemini-unified-bridge/bridge.env
+     chmod 600 ~/.config/gemini-unified-bridge/bridge.env  # заполнить аккаунты/proxy/profile
+  2. Собрать мост и probe:
+     cd "$REPO/bridge" && cargo build --release && cargo build --example task_probe
+  3. Настроить ~/.config/gemini-task-mcp/{dev.enabled,tunnel.token} (0600) и домен туннеля.
+  4. systemctl --user enable --now gemini-unified-bridge.service
+     systemctl --user start gemini-task-probe.service
+MSG

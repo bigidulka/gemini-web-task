@@ -1,0 +1,14 @@
+[Unit]
+Description=Gemini Unified Bridge (local headless OpenAI-compatible API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/gemini-unified-bridge/bridge.env
+ExecStart=@@REPO@@/bridge/target/release/gemini-unified-bridge serve --host 127.0.0.1 --port 8082
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

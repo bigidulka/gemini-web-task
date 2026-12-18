@@ -1,0 +1,6 @@
+/target
+/vendor/spidermonkey/
+*.env
+/state/
+*.cookies
+.DS_Store
