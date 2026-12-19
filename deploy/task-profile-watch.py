@@ -116,7 +116,7 @@ def verify_and_rebind(routes: list[dict], index: int) -> bool:
         input=json.dumps({"route": candidate, "operation": "catalog"}),
         text=True,
         capture_output=True,
-        timeout=45,
+        timeout=90,
         cwd=str(BRIDGE_DIR),
         env={"HOME": str(HOME), "PATH": "/usr/bin:/bin"},
     )

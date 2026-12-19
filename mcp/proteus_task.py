@@ -40,24 +40,65 @@ SERVERS = """() => {
 # Request-specific anti-CSRF value is consumed in the same page. Only the Task
 # response stream leaves it. No credential is read back by the bridge.
 START = """async ({operation,body,model})=>{
-    if(location.origin!=="https://gemini.google.com")return false;
+    if(location.origin!=="https://gemini.google.com")return "origin";
     const base="/_/BardChatUi/graphql";
     const csrf=await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"});
-    if(!csrf.ok)return false;
+    if(!csrf.ok)return `xsrf:${csrf.status}`;
     const headers={"content-type":"application/json","accept":"application/json",
         "X-Framework-XSRF-Token":(await csrf.text()).trim()};
     if(model)headers["x-goog-ext-525001261-bin"]=model;
     const response=await fetch(base+"/schemas/GEMINI_WEB_GRAPHQL/"+operation,{
         method:"POST",headers,redirect:"error",body:JSON.stringify(body)});
-    if(!response.ok)return false;
+    if(!response.ok)return `graphql:${response.status}`;
     const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
     window.readTaskSegment=async()=>await reader.read();
-    return true;
+    return "ok";
 }"""
 
 
+def sanitize(message: str) -> str:
+    import re
+    message = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "<email>", message)
+    message = re.sub(r"[A-Za-z0-9_=-]{24,}", "<token>", message)
+    return " ".join(message.split())[:200]
+
+
+STAGE = "init"
+
+
+class WorkerError(RuntimeError):
+    code = 1
+
+
+class AuthError(WorkerError):
+    code = 42
+
+
+class CatalogError(WorkerError):
+    code = 43
+
+
+class RouteError(WorkerError):
+    code = 45
+
+
+def read_servers(page):
+    for _ in range(120):
+        try:
+            servers = page.eval(SERVERS)
+            if isinstance(servers, list):
+                return servers
+        except Exception:
+            pass
+        time.sleep(0.1)
+    return None
+
+
 def main():
+    global STAGE
     request = json.load(sys.stdin)
+    op = request.get("operation")
+    STAGE = "route"
     route = request["route"]
     meta = store.find(route["profile"])
     running = store.running().get(meta["id"])
@@ -69,12 +110,14 @@ def main():
         or running["pid"] != route["pid"]
         or running["started_at"] != route["started"]
     ):
-        raise RuntimeError("Profile must be revalidated")
+        raise RouteError("Profile must be revalidated")
     op = request["operation"]
     if op not in ("catalog", "executeSubscription", "executeQuery"):
         raise ValueError
     with closing(live_browser(meta)) as browser, closing(browser.new_page()) as page:
+        STAGE = "page"
         page.goto("https://gemini.google.com/customize/connectors", wait=False)
+        STAGE = "identity"
         for _ in range(120):
             try:
                 if page.call(IDENTITY, route["account"]):
@@ -83,21 +126,25 @@ def main():
                 pass
             time.sleep(0.2)
         else:
-            raise RuntimeError("Sign in to the assigned account")
+            raise AuthError("Sign in to the assigned account")
         if op == "catalog":
-            for _ in range(50):
-                servers = page.eval(SERVERS)
-                if isinstance(servers, list):
-                    break
-                time.sleep(.1)
-            if not isinstance(servers, list):
-                raise RuntimeError("No catalog")
+            STAGE = "catalog"
+            servers = read_servers(page)
+            if servers is None:
+                page.goto("https://gemini.google.com/customize/connectors", wait=False)
+                time.sleep(0.5)
+                servers = read_servers(page)
+            if servers is None:
+                raise CatalogError("No catalog")
             print(json.dumps(servers))
             return
-        if not page.call(
+        STAGE = "start"
+        started = page.call(
             START, {k: request[k] for k in ("operation", "body", "model")}
-        ):
-            raise RuntimeError("Unavailable")
+        )
+        if started != "ok":
+            raise WorkerError(f"Task start rejected ({started})")
+        STAGE = "stream"
         while True:
             chunk = page.eval("window.readTaskSegment()", timeout=610)
             if chunk["done"]:
@@ -109,5 +156,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (Exception, SystemExit):
-        sys.exit(1)
+    except Exception as exc:
+        print(
+            f"proteus_task failed at {STAGE}: {type(exc).__name__}: {sanitize(str(exc))}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(getattr(exc, "code", 1))

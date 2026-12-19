@@ -32,7 +32,7 @@ impl Profile {
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| BridgeError::Unavailable("Profile worker unavailable".into()))?;
@@ -53,9 +53,16 @@ impl Profile {
             .await
             .map_err(|_| BridgeError::Unavailable("Profile worker failed".into()))?;
         if !output.status.success() {
-            return Err(BridgeError::Auth(
-                "Check the signed-in Task profile, verified runtime and assigned route".into(),
-            ));
+            let code = output.status.code().unwrap_or(-1);
+            return Err(if code == 42 {
+                BridgeError::Auth(
+                    "Check the signed-in Task profile, verified runtime and assigned route".into(),
+                )
+            } else {
+                BridgeError::Unavailable(format!(
+                    "Task profile catalog failed (worker exit {code}); retry the turn"
+                ))
+            });
         }
         serde_json::from_slice(&output.stdout)
             .map_err(|_| BridgeError::Unavailable("Missing profile Task catalog".into()))
@@ -120,10 +127,13 @@ impl Session {
         .map_err(|_| unknown())?;
         // A truncated JSON array may already have yielded a validated resume
         // token. Keep that state, never a partial answer or the original prompt.
-        if let Ok((n, event)) = result {
-            if child.wait().await.is_ok_and(|s| s.success()) {
-                return Ok((n, event, state));
-            }
+        match result {
+            Ok((n, event)) => match child.wait().await {
+                Ok(status) if status.success() => return Ok((n, event, state)),
+                Ok(status) => tracing::warn!(%status, "Profile Task worker exited without success"),
+                Err(error) => tracing::warn!(%error, "Profile Task worker wait failed"),
+            },
+            Err(error) => tracing::warn!(%error, "Profile Task stream read failed"),
         }
         tracing::warn!("Profile Task stream interrupted");
         Ok((0, Value::Null, state))

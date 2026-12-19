@@ -695,6 +695,7 @@ struct TaskVisible {
     text_started: bool,
     resume: Arc<Mutex<Option<String>>>,
     observed: Option<Arc<Mutex<Option<Cursor>>>>,
+    last_event: Instant,
 }
 
 impl TaskVisible {
@@ -710,6 +711,7 @@ impl TaskVisible {
         {
             return false;
         }
+        self.last_event = Instant::now();
         if self.request.is_null() {
             self.chat = g["conversationId"].clone();
             self.request = g["requestId"].clone();
@@ -1076,6 +1078,7 @@ pub async fn run_task(
         text_started: false,
         resume: resume_shared.clone(),
         observed: observed.clone(),
+        last_event: Instant::now(),
     };
     let done = Arc::new(AtomicBool::new(false));
     let stop_giveup = Arc::new(tokio::sync::Notify::new());
@@ -1144,10 +1147,11 @@ pub async fn run_task(
                     return Err(BridgeError::Cancelled);
                 }
                 if reattaches >= TASK_MAX_UNAVAILABLE_REATTACHES
-                    || started.elapsed() >= TASK_MAX_UNAVAILABLE_ELAPSED
+                    || state.last_event.elapsed() >= TASK_MAX_UNAVAILABLE_ELAPSED
                 {
                     tracing::error!(
                         reattaches,
+                        idle_ms = state.last_event.elapsed().as_millis(),
                         cause, "Task reattach budget exhausted; outcome unknown"
                     );
                     return Err(BridgeError::TaskIndeterminate(format!(
@@ -1814,6 +1818,7 @@ mod tests {
             text_started: false,
             resume: Arc::new(Mutex::new(None)),
             observed: None,
+            last_event: Instant::now(),
         };
         let g = json!({"conversationId":"c_test","requestId":"r_test","phase":"STREAMING","turn":{"response":{
             "modelResponses":[{"thoughts":{"thoughtSteps":[{"thoughtBody":"Plan\n\n"}]},"textResponse":{"text":"Hi"}}]
@@ -1863,6 +1868,7 @@ mod tests {
             text_started: false,
             resume: Arc::new(Mutex::new(None)),
             observed: Some(observed.clone()),
+            last_event: Instant::now(),
         };
         let g = json!({
             "conversationId": "c_long_task",
