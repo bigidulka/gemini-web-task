@@ -25,6 +25,32 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 STATE_DIR = HOME / ".local/state/gemini-unified-bridge"
 HEALTH_URL = "http://127.0.0.1:8082/health"
 BRIDGE_UNIT = "gemini-unified-bridge.service"
+CATALOG_FAIL = STATE_DIR / "task-profile-watch.catalog-fail"
+LAST_RELAUNCH = STATE_DIR / "task-profile-watch.last-relaunch"
+
+
+def catalog_failures() -> int:
+    try:
+        return int(CATALOG_FAIL.read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def record_catalog_failure() -> int:
+    count = catalog_failures() + 1
+    CATALOG_FAIL.write_text(str(count))
+    return count
+
+
+def clear_catalog_failure() -> None:
+    try:
+        CATALOG_FAIL.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def relaunch_allowed() -> bool:
+    return not LAST_RELAUNCH.exists() or time.time() - LAST_RELAUNCH.stat().st_mtime >= 300
 
 
 def log(msg: str) -> None:
@@ -123,6 +149,41 @@ def verify_and_rebind(routes: list[dict], index: int) -> bool:
     return changed
 
 
+def close_orphan_pages(snapshot: dict | None, store) -> None:
+    """Close leftover Task tabs when no Task worker is running."""
+    if inflight(snapshot) != 0:
+        return
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if b"mcp/proteus_task.py" in (proc / "cmdline").read_bytes():
+                return
+        except OSError:
+            continue
+    opened = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for route in json.loads(CONFIG.read_text()):
+        meta = store.find(route["profile"])
+        if not meta:
+            continue
+        running = store.running().get(meta["id"])
+        if not running or not running.get("port"):
+            continue
+        base = f"http://127.0.0.1:{int(running['port'])}"
+        try:
+            with opened.open(base + "/json", timeout=3) as response:
+                targets = json.load(response)
+            for target in targets:
+                if target.get("type") == "page" and target.get("url", "").startswith(
+                    "https://gemini.google.com/customize/connectors"
+                ):
+                    with opened.open(base + "/json/close/" + target["id"], timeout=3) as response:
+                        response.read()
+                    log(f"closed orphan Task page for {meta['name']}")
+        except Exception as exc:
+            log(f"orphan page cleanup skipped: {type(exc).__name__}")
+
+
 def watch() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock = open(STATE_DIR / "task-profile-watch.lock", "w")
@@ -165,10 +226,13 @@ def watch() -> int:
             continue
         if verify_and_rebind(routes, index):
             route_changed = True
+        clear_catalog_failure()
         verified.add(index)
 
     snapshot = health()
     if task_slot_ready(snapshot) and not route_changed:
+        close_orphan_pages(snapshot, store)
+        clear_catalog_failure()
         return 0
     if snapshot is None:
         log("bridge health is unavailable")
@@ -177,9 +241,45 @@ def watch() -> int:
     # The Task slot is failing: confirm the profile and Dev are actually valid
     # before touching the bridge (a logged-out account must not cause restarts).
     for index in range(len(routes)):
-        if index not in verified:
+        if index in verified:
+            continue
+        try:
             verify_and_rebind(routes, index)
-
+            clear_catalog_failure()
+        except Exception as exc:
+            log(f"catalog verification failed: {exc}")
+            if inflight(snapshot) != 0:
+                log("Task slot busy; deferring profile recovery")
+                return 1
+            failures = record_catalog_failure()
+            log(f"consecutive catalog failures: {failures}")
+            if failures < 2 or not relaunch_allowed():
+                return 0
+            route = routes[index]
+            meta = store.find(route["profile"])
+            if not meta:
+                raise RuntimeError("profile not found")
+            log(f"relaunching wedged profile {meta['name']}")
+            engine.stop(meta["id"])
+            for _ in range(20):
+                if meta["id"] not in store.running():
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("profile did not stop")
+            engine.launch(meta, headless=True)
+            running = store.running().get(meta["id"])
+            if not running or not running.get("headless"):
+                raise RuntimeError("profile did not start headless")
+            log(f"relaunched {meta['name']} headless pid={running['pid']}")
+            LAST_RELAUNCH.write_text(str(int(time.time())))
+            if verify_and_rebind(routes, index):
+                route_changed = True
+            clear_catalog_failure()
+            snapshot = health()
+            if snapshot is None:
+                log("bridge health disappeared after profile relaunch")
+                return 1
     for _ in range(4):
         if inflight(snapshot) != 0:
             log("Task slot not ready; waiting for inflight to drain")

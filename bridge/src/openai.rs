@@ -259,7 +259,7 @@ pub enum Pick {
     },
     /// No account is usable; retry after `wait` seconds.
     Cooling(i64),
-    /// Every account needs re-authorization.
+    /// No eligible account is authorized.
     Reauth,
 }
 
@@ -292,10 +292,24 @@ pub fn pick_slot(
         .filter(|i| health[*i].usable && !exclude.contains(i))
         .collect();
     if candidates.is_empty() {
-        if health.iter().all(|s| s.needs_reauth) {
+        // Only consider accounts this request may actually use: a route-bound
+        // Task request excludes the web slots, so their healthy state must not
+        // hide a needs-reauth Task slot behind a misleading 429 cooldown.
+        let consider_all = health.iter().enumerate().all(|(i, _)| exclude.contains(&i));
+        let scope: Vec<&SlotHealth> = if consider_all {
+            health.iter().collect()
+        } else {
+            health
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !exclude.contains(i))
+                .map(|(_, s)| s)
+                .collect()
+        };
+        if !scope.is_empty() && scope.iter().all(|s| s.needs_reauth) {
             return Pick::Reauth;
         }
-        let wait = health
+        let wait = scope
             .iter()
             .filter(|s| !s.needs_reauth)
             .map(|s| (s.cooldown_until - now).max(1))
@@ -647,7 +661,7 @@ impl Pool {
                 Pick::Reauth => {
                     return Err(first_error.unwrap_or_else(|| {
                         BridgeError::Auth(format!(
-                            "every account needs re-authorization: {}",
+                            "no eligible account is authorized: {}",
                             self.labels().join(", ")
                         ))
                     }))
@@ -2855,6 +2869,11 @@ mod tests {
             },
         ];
         assert_eq!(pick_slot(&reauth, None, &[], 0, now), Pick::Reauth);
+        // A route-bound Task request excludes the healthy web slot. When the
+        // only eligible slot needs re-auth it must report that, not a cooling
+        // cooldown for the excluded account.
+        let route_only = [health(true, 0), reauth[0]];
+        assert_eq!(pick_slot(&route_only, None, &[0], 0, now), Pick::Reauth);
     }
 
     #[test]
