@@ -4,17 +4,23 @@ The user signs in normally. Only the dedicated tab talks to Google. No browser
 databases, cookie APIs, Chrome credentials, proxy URLs or browser storage.
 """
 
+import fcntl
 import json
+import os
 import queue
+import secrets
 import sys
 import threading
 import time
 from contextlib import closing
+from pathlib import Path
 
 from proteus import store
 from proteus.cli import live_browser
 
-BINDING = "__ptStream"
+BINDING_PREFIX = "__ptStream_"
+ORIGIN_URL = "https://gemini.google.com/customize/connectors"
+STATE_DIR = Path.home() / ".local/state/gemini-unified-bridge"
 
 CATALOG_JS = r"""async expected => {
     if (location.origin !== "https://gemini.google.com") return {err: "auth"};
@@ -56,6 +62,8 @@ CATALOG_JS = r"""async expected => {
 # Request-specific anti-CSRF value is consumed in the same page. Only the Task
 # response stream leaves it via CDP Runtime.addBinding push events — zero
 # Runtime.evaluate calls during streaming, avoiding Chromium's 100/min limit.
+# Reusing one shared signed-in connectors tab lets 8-16 concurrent streams run
+# over one HTTP/2 connection without hammering Google with N full page loads.
 RUN_STREAM_JS = r"""async ({expected,operation,body,model,binding})=>{
     const emit = window[binding];
     const send = msg => { try { emit(JSON.stringify(msg)); } catch {} };
@@ -149,8 +157,34 @@ def navigate_connectors(browser, page, timeout: float = 20.0) -> None:
         "Page.domContentEventFired",
         lambda _p, sid: loaded.set() if sid == page.session_id else None,
     )
-    page.send("Page.navigate", {"url": "https://gemini.google.com/customize/connectors"})
+    page.send("Page.navigate", {"url": ORIGIN_URL})
     loaded.wait(timeout)
+
+
+def acquire_shared_page(browser, profile_id: str, reload_page: bool = False):
+    """Reuse one persistent gemini.google.com/customize/connectors tab per profile.
+
+    Serialized with a per-profile file lock so a burst of concurrent workers
+    never races to open N tabs or trigger N simultaneous HTML page loads.
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / f"task-tab-{profile_id}.lock"
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = [
+            t
+            for t in browser.pages()
+            if (t.get("url") or "").startswith(ORIGIN_URL)
+        ]
+        if existing:
+            page = browser.attach_page(existing[0]["targetId"])
+            page.enable()
+            if reload_page:
+                navigate_connectors(browser, page)
+            return page
+        page = browser.new_page()
+        navigate_connectors(browser, page)
+        return page
 
 
 def eval_with_retry(page, fn_src: str, arg, await_promise: bool = True, timeout: float = 30.0):
@@ -189,14 +223,14 @@ def main():
         raise RouteError("Profile must be revalidated")
     if op not in ("catalog", "executeSubscription", "executeQuery"):
         raise ValueError
-    with closing(live_browser(meta)) as browser, closing(browser.new_page()) as page:
+    with closing(live_browser(meta)) as browser:
         STAGE = "page"
         if op == "catalog":
-            navigate_connectors(browser, page)
+            page = acquire_shared_page(browser, meta["id"], reload_page=False)
             STAGE = "catalog"
             res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
             if isinstance(res, dict) and res.get("err") == "catalog":
-                navigate_connectors(browser, page)
+                page = acquire_shared_page(browser, meta["id"], reload_page=True)
                 res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
             if not isinstance(res, dict) or not isinstance(res.get("servers"), list):
                 if isinstance(res, dict) and res.get("err") == "auth":
@@ -206,12 +240,14 @@ def main():
             print(json.dumps(res["servers"]))
             return
 
+        page = acquire_shared_page(browser, meta["id"], reload_page=False)
+        binding = BINDING_PREFIX + secrets.token_hex(8)
         events: queue.Queue = queue.Queue()
-        page.send("Runtime.addBinding", {"name": BINDING})
+        page.send("Runtime.addBinding", {"name": binding})
         browser.on(
             "Runtime.bindingCalled",
             lambda params, sid: events.put(("data", params.get("payload")))
-            if sid == page.session_id and params.get("name") == BINDING
+            if sid == page.session_id and params.get("name") == binding
             else None,
         )
         browser.on(
@@ -226,46 +262,51 @@ def main():
             if params.get("sessionId") == page.session_id
             else None,
         )
-        navigate_connectors(browser, page)
         STAGE = "start"
         payload = {
             "expected": route["account"],
             "operation": request["operation"],
             "body": request["body"],
             "model": request["model"],
-            "binding": BINDING,
+            "binding": binding,
         }
         # Start in-page async loop without awaiting it; stream arrives via Runtime.bindingCalled.
         eval_with_retry(page, RUN_STREAM_JS, payload, await_promise=False, timeout=20.0)
         STAGE = "stream"
         last_event = time.monotonic()
-        while True:
+        try:
+            while True:
+                try:
+                    kind, raw = events.get(timeout=5.0)
+                except queue.Empty:
+                    if not browser._reader.is_alive():
+                        raise WorkerError("CDP connection closed")
+                    if time.monotonic() - last_event >= 610.0:
+                        raise WorkerError("Task stream timed out")
+                    continue
+                last_event = time.monotonic()
+                if kind == "closed":
+                    raise WorkerError(f"Task page {raw}")
+                msg = json.loads(raw)
+                value = msg.get("value") or ""
+                if value:
+                    sys.stdout.write(value)
+                    sys.stdout.flush()
+                if msg.get("done"):
+                    err = msg.get("err")
+                    if err:
+                        STAGE = msg.get("stage") or STAGE
+                        if err == "auth":
+                            raise AuthError("Sign in to the assigned account")
+                        if STAGE == "start":
+                            raise WorkerError(f"Task start rejected ({err})")
+                        raise WorkerError(err)
+                    break
+        finally:
             try:
-                kind, raw = events.get(timeout=5.0)
-            except queue.Empty:
-                if not browser._reader.is_alive():
-                    raise WorkerError("CDP connection closed")
-                if time.monotonic() - last_event >= 610.0:
-                    raise WorkerError("Task stream timed out")
-                continue
-            last_event = time.monotonic()
-            if kind == "closed":
-                raise WorkerError(f"Task page {raw}")
-            msg = json.loads(raw)
-            value = msg.get("value") or ""
-            if value:
-                sys.stdout.write(value)
-                sys.stdout.flush()
-            if msg.get("done"):
-                err = msg.get("err")
-                if err:
-                    STAGE = msg.get("stage") or STAGE
-                    if err == "auth":
-                        raise AuthError("Sign in to the assigned account")
-                    if STAGE == "start":
-                        raise WorkerError(f"Task start rejected ({err})")
-                    raise WorkerError(err)
-                break
+                page.send("Runtime.removeBinding", {"name": binding})
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

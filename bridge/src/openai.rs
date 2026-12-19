@@ -121,12 +121,14 @@ struct AppState {
     listen_port: u16,
 }
 
-/// Per-account concurrency cap. The web app punishes parallel load, and a spike
-/// on one account must not starve the others.
-const MAX_INFLIGHT_PER_ACCOUNT: usize = 4;
+/// Per-account concurrency cap. With shared-tab HTTP/2 multiplexing and
+/// CDP binding push streaming, one Ultra account sustains 8+ concurrent Task
+/// turns cleanly; keep 8 as the default (configurable 1..=64 via
+/// GEMINI_TASK_MAX_INFLIGHT).
+const MAX_INFLIGHT_PER_ACCOUNT: usize = 8;
 
-/// Runtime concurrency cap; defaults to 4 and can be raised for benchmarks
-/// with GEMINI_TASK_MAX_INFLIGHT (1..=64).
+/// Runtime concurrency cap; defaults to 8 and can be tuned with
+/// GEMINI_TASK_MAX_INFLIGHT (1..=64).
 fn max_inflight() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -135,6 +137,20 @@ fn max_inflight() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=64).contains(n))
             .unwrap_or(MAX_INFLIGHT_PER_ACCOUNT)
+    })
+}
+
+/// Optional minimum spacing (ms) between Task dispatches on the same account so
+/// a burst of 8-16 requests ramps smoothly instead of tripping Google's cold
+/// burst anti-bot/1095 guard. Defaults to 350ms (0 disables).
+fn task_dispatch_pacing_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("GEMINI_TASK_DISPATCH_PACING_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| *n <= 5000)
+            .unwrap_or(350)
     })
 }
 /// A `violation of Terms of Service` refusal is re-checked after this first
@@ -185,6 +201,8 @@ struct Slot {
     /// refreshed lazily on `/v1/quota`, after warm-up, and on `1037` / `429`.
     quota: Mutex<Option<AccountQuota>>,
     quota_inflight: tokio::sync::Mutex<()>,
+    /// Next allowed Task dispatch instant on this account (smooths bursts).
+    next_task_dispatch: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Slot {
@@ -203,6 +221,29 @@ impl Slot {
             last_error: Mutex::new(None),
             quota: Mutex::new(None),
             quota_inflight: tokio::sync::Mutex::new(()),
+            next_task_dispatch: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn pace_task_dispatch(&self) {
+        let step_ms = task_dispatch_pacing_ms();
+        if step_ms == 0 {
+            return;
+        }
+        let step = std::time::Duration::from_millis(step_ms);
+        let wait_until = {
+            let mut next = self.next_task_dispatch.lock().await;
+            let now = tokio::time::Instant::now();
+            let scheduled = match *next {
+                Some(t) if t > now => t,
+                _ => now,
+            };
+            *next = Some(scheduled + step);
+            scheduled
+        };
+        let now = tokio::time::Instant::now();
+        if wait_until > now {
+            tokio::time::sleep_until(wait_until).await;
         }
     }
 
@@ -637,7 +678,7 @@ impl Pool {
     ) -> Result<Lease, BridgeError> {
         let mut exclude = exclude.to_vec();
         let task = model_key.and_then(crate::web::task::task_mode).is_some();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
         if !task {
             exclude.extend(self.slots.iter().enumerate().filter(|(_,slot)|slot.route.get().is_some()).map(|(i,_)|i));
         }
@@ -662,7 +703,7 @@ impl Pool {
                 }) => {
                     // Only wait before dispatch. Pi tool results resume without acquiring.
                     tokio::time::timeout_at(deadline, released).await.map_err(|_| {
-                        BridgeError::Quota("Task concurrency limit reached. Waited 90s for a free slot. Request was not sent.".into())
+                        BridgeError::Quota("Task concurrency limit reached. Waited 180s for a free slot. Request was not sent.".into())
                     })?;
                     continue;
                 }
@@ -690,14 +731,18 @@ impl Pool {
                         continue;
                     }
                     self.cursor.store(idx + 1, Ordering::Relaxed);
-                    return Ok(Lease {
+                    let lease = Lease {
                         pool: Arc::clone(self),
                         idx,
                         client,
                         model_key: model_key.map(str::to_owned),
                         resolved_model_key: None,
                         released: AtomicBool::new(false),
-                    });
+                    };
+                    if task {
+                        self.slots[idx].pace_task_dispatch().await;
+                    }
+                    return Ok(lease);
                 }
                 Err(e) => {
                     // Bootstrap failures are per-account: skip this one and let the
@@ -3031,7 +3076,13 @@ mod tests {
         let short = std::time::Duration::from_millis(50);
         assert!(tokio::time::timeout(short, &mut next).await.is_err());
         drop(leases.pop());
-        let lease = tokio::time::timeout(short, next).await.unwrap().unwrap();
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_millis(task_dispatch_pacing_ms() + 200),
+            next,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(lease.idx, 1);
         assert_eq!(slot.inflight.load(Ordering::Relaxed), max_inflight());
         slot.cooldown_until.store(crate::account::now_unix() + 60, Ordering::Relaxed);

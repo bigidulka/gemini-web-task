@@ -150,7 +150,7 @@ def verify_and_rebind(routes: list[dict], index: int) -> bool:
 
 
 def close_orphan_pages(snapshot: dict | None, store) -> None:
-    """Close leftover Task tabs when no Task worker is running."""
+    """Keep at most one shared connectors tab per profile when idle."""
     if inflight(snapshot) != 0:
         return
     for proc in Path("/proc").iterdir():
@@ -173,13 +173,17 @@ def close_orphan_pages(snapshot: dict | None, store) -> None:
         try:
             with opened.open(base + "/json", timeout=3) as response:
                 targets = json.load(response)
-            for target in targets:
-                if target.get("type") == "page" and target.get("url", "").startswith(
-                    "https://gemini.google.com/customize/connectors"
-                ):
-                    with opened.open(base + "/json/close/" + target["id"], timeout=3) as response:
-                        response.read()
-                    log(f"closed orphan Task page for {meta['name']}")
+            connectors = [
+                t
+                for t in targets
+                if t.get("type") == "page"
+                and t.get("url", "").startswith("https://gemini.google.com/customize/connectors")
+            ]
+            # Keep 1 warm shared connectors tab so bursts don't reload HTML pages.
+            for target in connectors[1:]:
+                with opened.open(base + "/json/close/" + target["id"], timeout=3) as response:
+                    response.read()
+                log(f"closed extra Task page for {meta['name']}")
         except Exception as exc:
             log(f"orphan page cleanup skipped: {type(exc).__name__}")
 
