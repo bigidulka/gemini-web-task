@@ -2069,7 +2069,7 @@ async fn task_chat_completions(
     };
     if crate::web::task::is_uncertain_replay(&binding_key, &prompt_hash) {
         return error_response(&BridgeError::TaskIndeterminate(
-            "previous Task turn outcome is unknown after upstream code 14; blind replay of the same prompt is blocked. Inspect the existing Task and send a different follow-up prompt.".into(),
+            "previous Task turn outcome is unknown after interruption; blind replay of the same prompt is blocked. Inspect the existing Task and send a different follow-up prompt.".into(),
         ));
     }
     let fp = crate::web::task::session_fingerprint(&binding_key);

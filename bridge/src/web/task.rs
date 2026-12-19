@@ -468,7 +468,12 @@ fn message_is_unavailable(message: &str) -> bool {
 /// Google Task stream can emit code 14 ("The service is currently unavailable")
 /// while the remote Task keeps running. Re-subscribing with the same resumeToken
 /// is safe; replaying the prompt is not.
-fn generation_error_is_unavailable(e: &Value) -> bool {
+fn needs_reattach(e: &Value) -> bool {
+    // No complete event after a profile disconnect. Only a token observed on
+    // this same turn can resume it, otherwise the outcome remains unknown.
+    if e.is_null() {
+        return true;
+    }
     let g = &e["data"]["generate"];
     if let Some(err) = g.get("error").filter(|v| v.is_object()) {
         if error_code_is_14(err)
@@ -1133,7 +1138,8 @@ pub async fn run_task(
         let started = Instant::now();
         let _ = count;
         loop {
-            if generation_error_is_unavailable(&e) {
+            if needs_reattach(&e) {
+                let cause = if e.is_null() { "profile disconnect or empty stream" } else { "upstream code 14" };
                 if cancel.load(Ordering::SeqCst) {
                     return Err(BridgeError::Cancelled);
                 }
@@ -1142,16 +1148,16 @@ pub async fn run_task(
                 {
                     tracing::error!(
                         reattaches,
-                        "Task code 14 reattach budget exhausted; outcome unknown"
+                        cause, "Task reattach budget exhausted; outcome unknown"
                     );
                     return Err(BridgeError::TaskIndeterminate(format!(
-                        "Task hit upstream code 14 (service unavailable) and could not be reattached after {reattaches} attempts; outcome unknown, do not replay the prompt"
+                        "Task hit {cause} and could not be reattached after {reattaches} attempts; outcome unknown, do not replay the prompt"
                     )));
                 }
                 let Some(token) = error_resume_token(&e, &resume_shared) else {
-                    tracing::error!("Task code 14 without a resumeToken; outcome unknown");
+                    tracing::error!(cause, "Task interrupted without a resumeToken; outcome unknown");
                     return Err(BridgeError::TaskIndeterminate(
-                        "Task hit upstream code 14 before a resumeToken was observed; outcome unknown, do not replay the prompt".into(),
+                        format!("Task hit {cause} before a resumeToken was observed; outcome unknown, do not replay the prompt"),
                     ));
                 };
                 let ge = &e["data"]["generate"];
@@ -1165,7 +1171,7 @@ pub async fn run_task(
                         state.chat = Value::String(err_cid.to_owned());
                     } else if state.chat != err_cid {
                         return Err(BridgeError::Upstream(
-                            "Task code 14 changed conversation".into(),
+                            "Task changed conversation".into(),
                         ));
                     }
                 }
@@ -1173,14 +1179,14 @@ pub async fn run_task(
                     if state.request.is_null() {
                         state.request = Value::String(err_req.to_owned());
                     } else if state.request != err_req {
-                        return Err(BridgeError::Upstream("Task code 14 changed request".into()));
+                        return Err(BridgeError::Upstream("Task changed request".into()));
                     }
                 }
                 let delay = unavailable_backoff(reattaches);
                 tracing::warn!(
                     attempt = reattaches + 1,
                     delay_ms = delay.as_millis(),
-                    "Task code 14 unavailable; re-subscribing to same live turn without replay"
+                    cause, "Task interrupted; re-subscribing to same live turn without replay"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
@@ -1196,7 +1202,7 @@ pub async fn run_task(
                     Ok((more, next_event, next_state)) => {
                         let _ = more;
                         state = next_state;
-                        if generation_error_is_unavailable(&next_event) {
+                        if needs_reattach(&next_event) {
                             e = next_event;
                             continue;
                         }
@@ -1211,14 +1217,14 @@ pub async fn run_task(
                             }
                             if !state.chat.is_null() && state.chat != c {
                                 return Err(BridgeError::Upstream(
-                                    "Task code 14 reattach changed conversation".into(),
+                                    "Task reattach changed conversation".into(),
                                 ));
                             }
                         }
                         if let Some(r) = n["requestId"].as_str().filter(|s| !s.is_empty()) {
                             if !state.request.is_null() && state.request != r {
                                 return Err(BridgeError::Upstream(
-                                    "Task code 14 reattach changed request".into(),
+                                    "Task reattach changed request".into(),
                                 ));
                             }
                         }
@@ -1234,12 +1240,12 @@ pub async fn run_task(
                             );
                             let snippet: String = raw.chars().take(240).collect();
                             return Err(BridgeError::TaskIndeterminate(format!(
-                                "Task code 14 re-subscribe was rejected ({snippet}); outcome unknown, do not replay the prompt"
+                                "Task re-subscribe after {cause} was rejected ({snippet}); outcome unknown, do not replay the prompt"
                             )));
                         }
                         tracing::info!(
                             attempt = reattaches,
-                            "Task live turn reattached after code 14"
+                            cause, "Task live turn reattached"
                         );
                         e = next_event;
                         continue;
@@ -1250,10 +1256,10 @@ pub async fn run_task(
                         }
                         tracing::warn!(
                             error = %err,
-                            "Task code 14 re-subscribe failed; outcome unknown"
+                            cause, "Task re-subscribe failed; outcome unknown"
                         );
                         return Err(BridgeError::TaskIndeterminate(format!(
-                            "Task code 14 followed by re-subscribe failure ({err}); outcome unknown, do not replay the prompt"
+                            "Task {cause} followed by re-subscribe failure ({err}); outcome unknown, do not replay the prompt"
                         )));
                     }
                 }
@@ -1343,7 +1349,7 @@ pub async fn run_task(
             let _ = more;
             state = next_state;
             let n = &next["data"]["generate"];
-            if generation_error_is_unavailable(&next) {
+            if needs_reattach(&next) {
                 resumes += 1;
                 e = next;
                 continue;
@@ -2001,6 +2007,19 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_profile_keeps_only_the_observed_resume_token() {
+        let data = br#"[{"data":{"generate":{"conversationId":"c_test","requestId":"r_test","resumeToken":"live"}}},"#;
+        let shared = Arc::new(Mutex::new(None));
+        assert!(super::super::transport::task_result(data.as_slice(), &mut |g| {
+            *shared.lock().unwrap() = g["resumeToken"].as_str().map(str::to_owned);
+        }).is_err());
+        assert!(needs_reattach(&Value::Null));
+        assert_eq!(error_resume_token(&Value::Null, &shared).as_deref(), Some("live"));
+        *shared.lock().unwrap() = None;
+        assert!(error_resume_token(&Value::Null, &shared).is_none());
+    }
+
+    #[test]
     fn code14_is_reattached_with_resume_token_not_prompt() {
         let e = json!({
             "data": {"generate": {
@@ -2009,9 +2028,9 @@ mod tests {
                 "error": {"code": 14.0, "message": "The service is currently unavailable."}
             }}
         });
-        assert!(generation_error_is_unavailable(&e));
+        assert!(needs_reattach(&e));
         let other = json!({"data": {"generate": {"error": {"code": 4, "message": "bad"}}}});
-        assert!(!generation_error_is_unavailable(&other));
+        assert!(!needs_reattach(&other));
         let shared = Arc::new(Mutex::new(Some("resume-token".to_string())));
         assert_eq!(error_resume_token(&e, &shared).as_deref(), Some("resume-token"));
         let vars = resume_with_token(&json!("client-turn"), "resume-token");
