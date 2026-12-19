@@ -1,0 +1,16 @@
+[Unit]
+Description=Keep Gemini Task profiles running and route bindings verified
+After=gemini-unified-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=@@REPO@@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/Projects/proteus-browser/.venv/bin/python -B @@REPO@@/deploy/task-profile-watch.py --loop
+Restart=on-failure
+RestartSec=10
+# A watchdog restart must not kill the headless profile it launched.
+KillMode=process
+
+[Install]
+WantedBy=default.target

@@ -7,7 +7,8 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 BIN_DIR="$HOME/.local/bin"
 
 mkdir -p "$UNIT_DIR" "$BIN_DIR"
-for unit in gemini-unified-bridge.service gemini-task-probe.service; do
+for unit in gemini-unified-bridge.service gemini-task-probe.service \
+            gemini-task-profile-watch.service; do
   rm -f "$UNIT_DIR/$unit"
   sed "s|@@REPO@@|$REPO|g" "$REPO/deploy/systemd/$unit" > "$UNIT_DIR/$unit"
   chmod 644 "$UNIT_DIR/$unit"
