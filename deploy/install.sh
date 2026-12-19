@@ -15,6 +15,15 @@ for unit in gemini-unified-bridge.service gemini-task-probe.service; do
 done
 ln -sfn "$REPO/mcp/pi-task" "$BIN_DIR/pi-task"
 echo "installed $BIN_DIR/pi-task -> $REPO/mcp/pi-task"
+PI_EXT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions"
+mkdir -p "$PI_EXT_DIR"
+src="$REPO/bridge/examples/gemini-task-confirm.ts"
+dest="$PI_EXT_DIR/gemini-task-confirm.ts"
+if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+  ln -s "$src" "$dest"
+elif ! [[ "$dest" -ef "$src" ]]; then
+  echo "Existing Pi extension preserved at $dest. Check its version before use." >&2
+fi
 systemctl --user daemon-reload || true
 
 cat <<MSG

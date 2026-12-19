@@ -1615,7 +1615,7 @@ async fn open_web_stream(
             item @ (StreamItem::Text(_) | StreamItem::Reasoning(_) | StreamItem::ToolCalls(_)),
         ) => Ok((rx, item)),
         Some(StreamItem::Err(e)) => Err(e),
-        Some(StreamItem::Done { .. }) | None => Err(BridgeError::Upstream(
+        Some(StreamItem::Done { .. } | StreamItem::Confirmation(_)) | None => Err(BridgeError::Upstream(
             "Gemini web returned an empty reply".into(),
         )),
     }
@@ -1865,6 +1865,7 @@ fn send_stream_item(
             *usage = u.to_openai();
             None
         }
+        StreamItem::Confirmation(_) => Some(BridgeError::InvalidRequest("Task confirmation requires Pi".into())),
         StreamItem::Err(e) => {
             *finish = "error".to_owned();
             Some(e)
@@ -2335,6 +2336,14 @@ async fn forward_task_stream(
                 window = tokens;
             }
             item = rx.recv() => match item {
+                Some(StreamItem::Confirmation(action)) => {
+                    let Some(bridge) = relay.as_mut() else { continue };
+                    if !bridge.can_confirm(&action) { continue; }
+                    let Some(tokens) = bridge.confirm(action, &mut btx, id, model, created).await else {
+                        return;
+                    };
+                    window = tokens;
+                }
                 Some(mut item) => {
                     if let StreamItem::Done { usage, .. } = &mut item {
                         pi::report_window(usage, window);

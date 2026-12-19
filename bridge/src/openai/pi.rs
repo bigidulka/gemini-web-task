@@ -1,6 +1,9 @@
 //! A Task continues to run while Pi owns an ordinary OpenAI tool turn.
 //! Only structured, validated requests from the peer-checked MCP socket enter here.
 use super::*;
+use crate::web::task::Confirmation;
+
+const CONFIRM: &str = "gemini_task_confirm";
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -13,6 +16,7 @@ struct Pending {
     key: String,
     model: String,
     name: String,
+    preview: Option<Value>,
     tx: oneshot::Sender<(Output, Value, u64)>,
 }
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> = LazyLock::new(Default::default);
@@ -118,9 +122,17 @@ pub(super) fn resume(key: &str, body: &ChatRequest) -> Option<Response> {
         || result.name.as_ref().is_some_and(|s| s != &p.name)
         || !body.messages[..index].last().is_some_and(|m| {
             m.role == "assistant"
-                && m.tool_calls
-                    .as_ref()
-                    .is_some_and(|c| c.len() == 1 && c[0].id == id && c[0].function.name == p.name)
+                && m.tool_calls.as_ref().is_some_and(|c| {
+                    c.len() == 1
+                        && c[0].id == id
+                        && c[0].function.name == p.name
+                        && p.preview.as_ref().is_none_or(|args| {
+                            serde_json::from_str::<Value>(&c[0].function.arguments)
+                                .ok()
+                                .as_ref()
+                                == Some(args)
+                        })
+                })
         })
     {
         return bad();
@@ -149,7 +161,15 @@ pub(super) fn resume(key: &str, body: &ChatRequest) -> Option<Response> {
     Some(response(rx))
 }
 
+enum Guard {
+    Open,
+    Expected(String, Value),
+    Denied,
+}
+
 pub(super) struct Relay {
+    confirm_enabled: bool,
+    guard: Guard,
     lines: Lines<BufReader<UnixStream>>,
     key: String,
     names: HashSet<String>,
@@ -174,10 +194,18 @@ impl Relay {
             .tool_choice
             .as_ref()
             .and_then(|v| v["function"]["name"].as_str());
+        // A bridge-only UI tool. Never expose it to Gemini's MCP catalog.
+        let confirm_enabled = !disabled
+            && selected.is_none()
+            && body.tools.iter().any(|t| t.function.name == CONFIRM);
         let tools: Vec<_> = body
             .tools
             .iter()
-            .filter(|t| !disabled && selected.is_none_or(|n| n == t.function.name))
+            .filter(|t| {
+                t.function.name != CONFIRM
+                    && !disabled
+                    && selected.is_none_or(|n| n == t.function.name)
+            })
             .filter(|t| {
                 !turn.starts_with('c')
                     || !["delegate_task", "agent_start"]
@@ -186,7 +214,7 @@ impl Relay {
             })
             .map(|t| &t.function)
             .collect();
-        if tools.is_empty() && !disabled {
+        if tools.is_empty() && !disabled && !confirm_enabled {
             return Err(BridgeError::InvalidRequest(
                 "Unknown requested Task tool".into(),
             ));
@@ -217,6 +245,8 @@ impl Relay {
         .map_err(|_| failed())??;
         info!(count = tools.len(), "Pi Task tools attached");
         Ok(Some(Self {
+            confirm_enabled,
+            guard: Guard::Open,
             lines,
             key: key.into(),
             names: tools.iter().map(|t| t.name.clone()).collect(),
@@ -230,6 +260,38 @@ impl Relay {
         }
     }
 
+    pub fn can_confirm(&self, action: &Confirmation) -> bool {
+        self.confirm_enabled
+            && self.names.contains(&action.name)
+            && matches!(self.guard, Guard::Open)
+    }
+
+    pub async fn confirm(
+        &mut self,
+        action: Confirmation,
+        out: &mut Output,
+        id: &str,
+        model: &str,
+        created: i64,
+    ) -> Option<u64> {
+        let call = json!({
+            "id":format!("call_confirm_{}", uuid::Uuid::new_v4().simple()),
+            "name":CONFIRM,
+            "arguments":{"tool":action.name, "arguments":action.arguments.to_string()}
+        });
+        let (tokens, reply) = self.ask(&call, out, id, model, created).await?;
+        // Never send the UI answer to the tool socket. Only the matching
+        // operation may cross the relay after Google's confirmation step.
+        let allowed = reply["content"] == r#"{"confirmed":true}"# && !out.is_closed();
+        self.guard = if allowed {
+            Guard::Expected(action.name, action.arguments)
+        } else {
+            Guard::Denied
+        };
+        action.reply.send(allowed).ok()?;
+        Some(tokens)
+    }
+
     pub async fn exchange(
         &mut self,
         call: Value,
@@ -238,11 +300,45 @@ impl Relay {
         model: &str,
         created: i64,
     ) -> Option<u64> {
-        let call_id = call["id"].as_str()?;
         let name = call["name"].as_str()?;
         if !self.names.contains(name) || !call["arguments"].is_object() {
             return None;
         }
+        let (tokens, content) = match &self.guard {
+            Guard::Open => self.ask(&call, out, id, model, created).await?,
+            Guard::Expected(tool, args) if name == tool && call["arguments"] == *args => {
+                self.guard = Guard::Open;
+                self.ask(&call, out, id, model, created).await?
+            }
+            _ => {
+                self.guard = Guard::Denied;
+                self.write_result(&json!({"id":call["id"], "content":"Action not authorized. Stop. Do not retry."})).await?;
+                return Some(0);
+            }
+        };
+        self.write_result(&content).await?;
+        Some(tokens)
+    }
+
+    async fn write_result(&mut self, content: &Value) -> Option<()> {
+        self.lines
+            .get_mut()
+            .get_mut()
+            .write_all(format!("{content}\n").as_bytes())
+            .await
+            .ok()
+    }
+
+    async fn ask(
+        &self,
+        call: &Value,
+        out: &mut Output,
+        id: &str,
+        model: &str,
+        created: i64,
+    ) -> Option<(u64, Value)> {
+        let call_id = call["id"].as_str()?;
+        let name = call["name"].as_str()?;
         let (tx, rx) = oneshot::channel();
         PENDING.lock().unwrap().insert(
             call_id.into(),
@@ -250,6 +346,7 @@ impl Relay {
                 key: self.key.clone(),
                 model: model.into(),
                 name: name.into(),
+                preview: (name == CONFIRM).then(|| call["arguments"].clone()),
                 tx,
             },
         );
@@ -269,10 +366,13 @@ impl Relay {
         // Release the last sender now. Some clients start execution only at EOF.
         *out = tokio::sync::mpsc::unbounded_channel().0;
         let result = if sent {
-            timeout(Duration::from_secs(90), rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
+            timeout(
+                Duration::from_secs(if name == CONFIRM { 240 } else { 90 }),
+                rx,
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
         } else {
             None
         };
@@ -281,14 +381,7 @@ impl Relay {
         *out = next;
         out.send(chunk(json!({"role":"assistant","content":""}), Value::Null))
             .ok()?;
-        let raw = format!("{content}\n");
-        self.lines
-            .get_mut()
-            .get_mut()
-            .write_all(raw.as_bytes())
-            .await
-            .ok()?;
-        Some(tokens)
+        Some((tokens, content))
     }
 }
 
@@ -296,6 +389,8 @@ impl Relay {
 async fn task_tool_handoff_stays_scoped_and_consumes_result_once() {
     let (a, b) = UnixStream::pair().unwrap();
     let mut relay = Relay {
+        confirm_enabled: true,
+        guard: Guard::Open,
         lines: BufReader::new(a).lines(),
         key: "source".into(),
         names: HashSet::from(["nonce".into()]),
@@ -489,4 +584,65 @@ fn task_usage_includes_pi_history_and_resets_after_compaction() {
     body.messages[0].content = Some(json!("🧪📍"));
     report_window(&mut usage, window_tokens(&body));
     assert_eq!((usage.prompt_tokens, usage.total_tokens), (3, 6));
+}
+
+#[tokio::test]
+async fn task_confirmation_binds_preview_and_blocks_a_changed_action() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut relay = Relay {
+        confirm_enabled: true,
+        guard: Guard::Open,
+        lines: BufReader::new(a).lines(),
+        key: "card".into(),
+        names: HashSet::from(["read".into()]),
+    };
+    let (reply, result) = oneshot::channel();
+    let action = Confirmation {
+        name: "read".into(),
+        arguments: json!({"path":"sample"}),
+        reply,
+    };
+    let (mut out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let driver = tokio::spawn(async move {
+        relay
+            .confirm(action, &mut out, "s", "gemini-task-neon", 1)
+            .await
+            .unwrap();
+        relay
+            .exchange(
+                json!({"id":"changed","name":"read","arguments":{"path":"other"}}),
+                &mut out,
+                "s",
+                "gemini-task-neon",
+                1,
+            )
+            .await
+    });
+    let bytes = rx.recv().await.unwrap().unwrap();
+    let event: Value = serde_json::from_slice(&bytes[6..]).unwrap();
+    let call = &event["choices"][0]["delta"]["tool_calls"][0];
+    let mut body:ChatRequest=serde_json::from_value(json!({"model":"gemini-task-neon","stream":true,"messages":[
+        {"role":"assistant","tool_calls":[call]}, {"role":"tool","tool_call_id":call["id"],"content":"{\"confirmed\":true}"}
+    ]})).unwrap();
+    let args = &mut body.messages[0].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments;
+    let original = std::mem::replace(args, "{}".into());
+    assert_eq!(resume("card", &body).unwrap().status(), 400);
+    body.messages[0].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = original;
+    let _response = resume("card", &body).unwrap();
+    assert!(result.await.unwrap());
+    assert_eq!(resume("card", &body).unwrap().status(), 400);
+    body.messages.push(serde_json::from_value(json!({"role":"user","content":"next"})).unwrap());
+    assert!(resume("card", &body).is_none());
+    assert_eq!(driver.await.unwrap(), Some(0));
+    let line = BufReader::new(b)
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line.contains("not authorized") && !line.contains("confirmed"));
 }

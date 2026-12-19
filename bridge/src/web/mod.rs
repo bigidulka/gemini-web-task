@@ -164,6 +164,8 @@ fn prune_convos(cache: &mut HashMap<u64, ConvoState>) {
 /// One streamed update emitted by [`WebClient::generate_stream`], mapped to an
 /// OpenAI SSE chunk by the HTTP layer.
 pub enum StreamItem {
+    /// A one-time Task decision. Never emit a permission card as answer text.
+    Confirmation(task::Confirmation),
     /// A reasoning (thinking) text delta.
     Reasoning(String),
     /// A visible content text delta (already `clean_reply`-ed).
