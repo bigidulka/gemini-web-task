@@ -5,61 +5,80 @@ databases, cookie APIs, Chrome credentials, proxy URLs or browser storage.
 """
 
 import json
+import queue
 import sys
+import threading
 import time
 from contextlib import closing
 
 from proteus import store
 from proteus.cli import live_browser
 
-IDENTITY = r"""async expected => {
-    if (location.origin !== "https://gemini.google.com") return false;
+BINDING = "__ptStream"
+
+CATALOG_JS = r"""async expected => {
+    if (location.origin !== "https://gemini.google.com") return {err: "auth"};
     const deadline = Date.now() + 12000;
+    let authed = false;
+    while (Date.now() < deadline) {
+        if (!authed) {
+            const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
+                .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
+            const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
+            if (id) {
+                const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id.toLowerCase()));
+                if (Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') !== expected) {
+                    return {err: "auth"};
+                }
+                authed = true;
+            }
+        }
+        if (authed) {
+            for(const node of document.querySelectorAll("script[data-bg3-relay-preload]")){
+                if(!node.textContent.includes("listCustomMcpServers"))continue;
+                try {
+                    for(const e of JSON.parse(node.textContent).events || []){
+                        if(!e.chunk?.startsWith("["))continue;
+                        const source=e.chunk.trimEnd().replace(/,$/,"");
+                        try {
+                            const list=JSON.parse(source.endsWith("]")?source:source+"]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
+                            if(list) return {servers: list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}))};
+                        }catch{}
+                    }
+                } catch {}
+            }
+        }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    return {err: authed ? "catalog" : "auth"};
+}"""
+
+# Request-specific anti-CSRF value is consumed in the same page. Only the Task
+# response stream leaves it via CDP Runtime.addBinding push events — zero
+# Runtime.evaluate calls during streaming, avoiding Chromium's 100/min limit.
+RUN_STREAM_JS = r"""async ({expected,operation,body,model,binding})=>{
+    const emit = window[binding];
+    const send = msg => { try { emit(JSON.stringify(msg)); } catch {} };
+    if (location.origin !== "https://gemini.google.com") { send({done:true, stage:"identity", err:"auth"}); return; }
+    const deadline = Date.now() + 12000;
+    let authed = false;
     while (Date.now() < deadline) {
         const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
             .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
         const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
         if (id) {
             const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id.toLowerCase()));
-            return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+            authed = Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+            break;
         }
         await new Promise(r => setTimeout(r, 200));
     }
-    return false;
-}"""
-
-SERVERS = r"""async () => {
-    const deadline = Date.now() + 12000;
-    while (true) {
-        for(const node of document.querySelectorAll("script[data-bg3-relay-preload]")){
-            if(!node.textContent.includes("listCustomMcpServers"))continue;
-            try {
-                for(const e of JSON.parse(node.textContent).events || []){
-                    if(!e.chunk?.startsWith("["))continue;
-                    const source=e.chunk.trimEnd().replace(/,$/,"");
-                    try {
-                        const list=JSON.parse(source.endsWith("]")?source:source+"]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
-                        if(list) return list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}));
-                    }catch{}
-                }
-            } catch {}
-        }
-        if (Date.now() >= deadline) return null;
-        await new Promise(r => setTimeout(r, 250));
-    }
-}"""
-
-# Request-specific anti-CSRF value is consumed in the same page. Only the Task
-# response stream leaves it. No credential is read back by the bridge.
-# Chunks are batched in the page so a long response does not turn into >100 CDP
-# Runtime.evaluate calls per minute (the browser enforces that automation limit).
-START = r"""async ({operation,body,model})=>{
-    if(location.origin!=="https://gemini.google.com")return "origin";
+    if (!authed) { send({done:true, stage:"identity", err:"auth"}); return; }
     const base="/_/BardChatUi/graphql";
     let csrf;
     try { csrf = await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"}); }
-    catch(e){ return "xsrf:network"; }
-    if(!csrf.ok)return `xsrf:${csrf.status}`;
+    catch(e){ send({done:true, stage:"start", err:"xsrf:network"}); return; }
+    if(!csrf.ok){ send({done:true, stage:"start", err:`xsrf:${csrf.status}`}); return; }
     const headers={"content-type":"application/json","accept":"application/json",
         "X-Framework-XSRF-Token":(await csrf.text()).trim()};
     if(model)headers["x-goog-ext-525001261-bin"]=model;
@@ -67,46 +86,34 @@ START = r"""async ({operation,body,model})=>{
     try {
         response=await fetch(base+"/schemas/GEMINI_WEB_GRAPHQL/"+operation,{
             method:"POST",headers,redirect:"error",body:JSON.stringify(body)});
-    } catch(e){ return "graphql:network"; }
-    if(!response.ok)return `graphql:${response.status}`;
+    } catch(e){ send({done:true, stage:"start", err:"graphql:network"}); return; }
+    if(!response.ok){ send({done:true, stage:"start", err:`graphql:${response.status}`}); return; }
     const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buf="", done=false, error=null, pending=null, timer=null, lastDeliver=Date.now();
-    const finish=(forceDone)=>{
-        clearTimeout(timer); timer=null;
-        if(!pending) return;
-        if(!forceDone && !buf.length) return;
-        const r=pending; pending=null;
-        const value=buf; buf=""; lastDeliver=Date.now();
-        r(forceDone ? {done:true, value, ...(error?{error}:{})} : {done:false, value});
+    let buf="", timer=null;
+    const flush=()=>{
+        if(timer){ clearTimeout(timer); timer=null; }
+        if(!buf.length) return;
+        const v=buf; buf="";
+        send({done:false, value:v});
     };
-    const pump=()=>{
-        if(!pending) return;
-        if(done){ finish(true); return; }
-        if(buf.length>=131072){ finish(false); return; }
-        if(timer) return;
-        const wait=Math.max(0, 4000-(Date.now()-lastDeliver));
-        timer=setTimeout(()=>{ timer=null; if(pending && (done || buf.length)) finish(done); }, wait);
+    const schedule=()=>{
+        if(buf.length>=65536){ flush(); return; }
+        if(!timer) timer=setTimeout(flush, 150);
     };
-    (async()=>{
-        try {
-            while(true){
-                const {value,done:d}=await reader.read();
-                if(d) break;
-                if(typeof value==="string") buf+=value;
-                else if(value) buf+=new TextDecoder().decode(value);
-                pump();
-            }
-        } catch(e){ error=String(e&&e.message||e); }
-        done=true;
-        pump();
-    })();
-    window.readTaskSegment = () => new Promise(resolve => {
-        if(pending){ resolve({done:true, value:"", error:"concurrent reader"}); return; }
-        if(done){ const value=buf; buf=""; resolve({done:true, value, ...(error?{error}:{})}); return; }
-        if(buf.length){ const value=buf; buf=""; lastDeliver=Date.now(); resolve({done:false, value}); return; }
-        pending=resolve;
-    });
-    return "ok";
+    try {
+        while(true){
+            const {value,done:d}=await reader.read();
+            if(d) break;
+            if(typeof value==="string") buf+=value;
+            else if(value) buf+=new TextDecoder().decode(value);
+            schedule();
+        }
+        flush();
+        send({done:true});
+    } catch(e){
+        flush();
+        send({done:true, stage:"stream", err:`Task stream error: ${String(e&&e.message||e)}`});
+    }
 }"""
 
 
@@ -136,6 +143,33 @@ class RouteError(WorkerError):
     code = 45
 
 
+def navigate_connectors(browser, page, timeout: float = 20.0) -> None:
+    loaded = threading.Event()
+    browser.on(
+        "Page.domContentEventFired",
+        lambda _p, sid: loaded.set() if sid == page.session_id else None,
+    )
+    page.send("Page.navigate", {"url": "https://gemini.google.com/customize/connectors"})
+    loaded.wait(timeout)
+
+
+def eval_with_retry(page, fn_src: str, arg, await_promise: bool = True, timeout: float = 30.0):
+    """Run one JS call, backing off if browser CDP automation rate-limits."""
+    expr = f"({fn_src})({json.dumps(arg)})"
+    for attempt in range(4):
+        try:
+            return page.eval(expr, await_promise=await_promise, timeout=timeout)
+        except Exception as exc:
+            msg = str(exc)
+            if "Automation rate limit" in msg and attempt < 3:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            if "Execution context was destroyed" in msg and attempt < 2:
+                time.sleep(0.5)
+                continue
+            raise
+
+
 def main():
     global STAGE
     request = json.load(sys.stdin)
@@ -157,43 +191,80 @@ def main():
         raise ValueError
     with closing(live_browser(meta)) as browser, closing(browser.new_page()) as page:
         STAGE = "page"
-        page.goto("https://gemini.google.com/customize/connectors", wait=False)
-        STAGE = "identity"
-        for _ in range(2):
-            try:
-                if page.call(IDENTITY, route["account"]):
-                    break
-            except Exception:
-                pass
-        else:
-            raise AuthError("Sign in to the assigned account")
         if op == "catalog":
+            navigate_connectors(browser, page)
             STAGE = "catalog"
-            servers = page.eval(SERVERS)
-            if not isinstance(servers, list):
-                page.goto("https://gemini.google.com/customize/connectors", wait=False)
-                time.sleep(0.5)
-                servers = page.eval(SERVERS)
-            if not isinstance(servers, list):
+            res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
+            if isinstance(res, dict) and res.get("err") == "catalog":
+                navigate_connectors(browser, page)
+                res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
+            if not isinstance(res, dict) or not isinstance(res.get("servers"), list):
+                if isinstance(res, dict) and res.get("err") == "auth":
+                    STAGE = "identity"
+                    raise AuthError("Sign in to the assigned account")
                 raise CatalogError("No catalog")
-            print(json.dumps(servers))
+            print(json.dumps(res["servers"]))
             return
-        STAGE = "start"
-        started = page.call(
-            START, {k: request[k] for k in ("operation", "body", "model")}
+
+        events: queue.Queue = queue.Queue()
+        page.send("Runtime.addBinding", {"name": BINDING})
+        browser.on(
+            "Runtime.bindingCalled",
+            lambda params, sid: events.put(("data", params.get("payload")))
+            if sid == page.session_id and params.get("name") == BINDING
+            else None,
         )
-        if started != "ok":
-            raise WorkerError(f"Task start rejected ({started})")
+        browser.on(
+            "Inspector.targetCrashed",
+            lambda _p, sid: events.put(("closed", "target crashed"))
+            if sid == page.session_id
+            else None,
+        )
+        browser.on(
+            "Target.detachedFromTarget",
+            lambda params, _sid: events.put(("closed", "target detached"))
+            if params.get("sessionId") == page.session_id
+            else None,
+        )
+        navigate_connectors(browser, page)
+        STAGE = "start"
+        payload = {
+            "expected": route["account"],
+            "operation": request["operation"],
+            "body": request["body"],
+            "model": request["model"],
+            "binding": BINDING,
+        }
+        # Start in-page async loop without awaiting it; stream arrives via Runtime.bindingCalled.
+        eval_with_retry(page, RUN_STREAM_JS, payload, await_promise=False, timeout=20.0)
         STAGE = "stream"
+        last_event = time.monotonic()
         while True:
-            chunk = page.eval("window.readTaskSegment()", timeout=610)
-            value = chunk.get("value") or ""
+            try:
+                kind, raw = events.get(timeout=5.0)
+            except queue.Empty:
+                if not browser._reader.is_alive():
+                    raise WorkerError("CDP connection closed")
+                if time.monotonic() - last_event >= 610.0:
+                    raise WorkerError("Task stream timed out")
+                continue
+            last_event = time.monotonic()
+            if kind == "closed":
+                raise WorkerError(f"Task page {raw}")
+            msg = json.loads(raw)
+            value = msg.get("value") or ""
             if value:
                 sys.stdout.write(value)
                 sys.stdout.flush()
-            if chunk.get("done"):
-                if chunk.get("error"):
-                    raise WorkerError(f"Task stream error: {chunk['error']}")
+            if msg.get("done"):
+                err = msg.get("err")
+                if err:
+                    STAGE = msg.get("stage") or STAGE
+                    if err == "auth":
+                        raise AuthError("Sign in to the assigned account")
+                    if STAGE == "start":
+                        raise WorkerError(f"Task start rejected ({err})")
+                    raise WorkerError(err)
                 break
 
 
