@@ -14,44 +14,98 @@ from proteus.cli import live_browser
 
 IDENTITY = r"""async expected => {
     if (location.origin !== "https://gemini.google.com") return false;
-    const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
-        .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
-    const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
-    if (!id) return false;
-    const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(id.toLowerCase()));
-    return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+        const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
+            .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
+        const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
+        if (id) {
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id.toLowerCase()));
+            return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+        }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    return false;
 }"""
 
-SERVERS = """() => {
-    for(const node of document.querySelectorAll("script[data-bg3-relay-preload]")){
-        if(!node.textContent.includes("listCustomMcpServers"))continue;
-        for(const e of JSON.parse(node.textContent).events || []){
-            if(!e.chunk?.startsWith("["))continue;
-            const source=e.chunk.trimEnd().replace(/,$/,"");
+SERVERS = r"""async () => {
+    const deadline = Date.now() + 12000;
+    while (true) {
+        for(const node of document.querySelectorAll("script[data-bg3-relay-preload]")){
+            if(!node.textContent.includes("listCustomMcpServers"))continue;
             try {
-                const list=JSON.parse(source.endsWith("]")?source:source+"]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
-                if(list) return list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}));
-            }catch{}
+                for(const e of JSON.parse(node.textContent).events || []){
+                    if(!e.chunk?.startsWith("["))continue;
+                    const source=e.chunk.trimEnd().replace(/,$/,"");
+                    try {
+                        const list=JSON.parse(source.endsWith("]")?source:source+"]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
+                        if(list) return list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}));
+                    }catch{}
+                }
+            } catch {}
         }
+        if (Date.now() >= deadline) return null;
+        await new Promise(r => setTimeout(r, 250));
     }
-    return null;
 }"""
 
 # Request-specific anti-CSRF value is consumed in the same page. Only the Task
 # response stream leaves it. No credential is read back by the bridge.
-START = """async ({operation,body,model})=>{
+# Chunks are batched in the page so a long response does not turn into >100 CDP
+# Runtime.evaluate calls per minute (the browser enforces that automation limit).
+START = r"""async ({operation,body,model})=>{
     if(location.origin!=="https://gemini.google.com")return "origin";
     const base="/_/BardChatUi/graphql";
-    const csrf=await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"});
+    let csrf;
+    try { csrf = await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"}); }
+    catch(e){ return "xsrf:network"; }
     if(!csrf.ok)return `xsrf:${csrf.status}`;
     const headers={"content-type":"application/json","accept":"application/json",
         "X-Framework-XSRF-Token":(await csrf.text()).trim()};
     if(model)headers["x-goog-ext-525001261-bin"]=model;
-    const response=await fetch(base+"/schemas/GEMINI_WEB_GRAPHQL/"+operation,{
-        method:"POST",headers,redirect:"error",body:JSON.stringify(body)});
+    let response;
+    try {
+        response=await fetch(base+"/schemas/GEMINI_WEB_GRAPHQL/"+operation,{
+            method:"POST",headers,redirect:"error",body:JSON.stringify(body)});
+    } catch(e){ return "graphql:network"; }
     if(!response.ok)return `graphql:${response.status}`;
     const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
-    window.readTaskSegment=async()=>await reader.read();
+    let buf="", done=false, error=null, pending=null, timer=null, lastDeliver=Date.now();
+    const finish=(forceDone)=>{
+        clearTimeout(timer); timer=null;
+        if(!pending) return;
+        if(!forceDone && !buf.length) return;
+        const r=pending; pending=null;
+        const value=buf; buf=""; lastDeliver=Date.now();
+        r(forceDone ? {done:true, value, ...(error?{error}:{})} : {done:false, value});
+    };
+    const pump=()=>{
+        if(!pending) return;
+        if(done){ finish(true); return; }
+        if(buf.length>=131072){ finish(false); return; }
+        if(timer) return;
+        const wait=Math.max(0, 4000-(Date.now()-lastDeliver));
+        timer=setTimeout(()=>{ timer=null; if(pending && (done || buf.length)) finish(done); }, wait);
+    };
+    (async()=>{
+        try {
+            while(true){
+                const {value,done:d}=await reader.read();
+                if(d) break;
+                if(typeof value==="string") buf+=value;
+                else if(value) buf+=new TextDecoder().decode(value);
+                pump();
+            }
+        } catch(e){ error=String(e&&e.message||e); }
+        done=true;
+        pump();
+    })();
+    window.readTaskSegment = () => new Promise(resolve => {
+        if(pending){ resolve({done:true, value:"", error:"concurrent reader"}); return; }
+        if(done){ const value=buf; buf=""; resolve({done:true, value, ...(error?{error}:{})}); return; }
+        if(buf.length){ const value=buf; buf=""; lastDeliver=Date.now(); resolve({done:false, value}); return; }
+        pending=resolve;
+    });
     return "ok";
 }"""
 
@@ -82,18 +136,6 @@ class RouteError(WorkerError):
     code = 45
 
 
-def read_servers(page):
-    for _ in range(120):
-        try:
-            servers = page.eval(SERVERS)
-            if isinstance(servers, list):
-                return servers
-        except Exception:
-            pass
-        time.sleep(0.1)
-    return None
-
-
 def main():
     global STAGE
     request = json.load(sys.stdin)
@@ -111,30 +153,28 @@ def main():
         or running["started_at"] != route["started"]
     ):
         raise RouteError("Profile must be revalidated")
-    op = request["operation"]
     if op not in ("catalog", "executeSubscription", "executeQuery"):
         raise ValueError
     with closing(live_browser(meta)) as browser, closing(browser.new_page()) as page:
         STAGE = "page"
         page.goto("https://gemini.google.com/customize/connectors", wait=False)
         STAGE = "identity"
-        for _ in range(120):
+        for _ in range(2):
             try:
                 if page.call(IDENTITY, route["account"]):
                     break
             except Exception:
                 pass
-            time.sleep(0.2)
         else:
             raise AuthError("Sign in to the assigned account")
         if op == "catalog":
             STAGE = "catalog"
-            servers = read_servers(page)
-            if servers is None:
+            servers = page.eval(SERVERS)
+            if not isinstance(servers, list):
                 page.goto("https://gemini.google.com/customize/connectors", wait=False)
                 time.sleep(0.5)
-                servers = read_servers(page)
-            if servers is None:
+                servers = page.eval(SERVERS)
+            if not isinstance(servers, list):
                 raise CatalogError("No catalog")
             print(json.dumps(servers))
             return
@@ -147,10 +187,14 @@ def main():
         STAGE = "stream"
         while True:
             chunk = page.eval("window.readTaskSegment()", timeout=610)
-            if chunk["done"]:
+            value = chunk.get("value") or ""
+            if value:
+                sys.stdout.write(value)
+                sys.stdout.flush()
+            if chunk.get("done"):
+                if chunk.get("error"):
+                    raise WorkerError(f"Task stream error: {chunk['error']}")
                 break
-            sys.stdout.write(chunk["value"])
-            sys.stdout.flush()
 
 
 if __name__ == "__main__":
