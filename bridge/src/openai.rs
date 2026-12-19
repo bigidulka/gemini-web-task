@@ -124,6 +124,19 @@ struct AppState {
 /// Per-account concurrency cap. The web app punishes parallel load, and a spike
 /// on one account must not starve the others.
 const MAX_INFLIGHT_PER_ACCOUNT: usize = 4;
+
+/// Runtime concurrency cap; defaults to 4 and can be raised for benchmarks
+/// with GEMINI_TASK_MAX_INFLIGHT (1..=64).
+fn max_inflight() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("GEMINI_TASK_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(MAX_INFLIGHT_PER_ACCOUNT)
+    })
+}
 /// A `violation of Terms of Service` refusal is re-checked after this first
 /// pause, doubling per consecutive refusal up to the cap.
 const TOS_COOLDOWN_SECS: i64 = 30 * 60;
@@ -205,7 +218,7 @@ impl Slot {
     }
 
     fn usable_for(&self, now: i64, model_key: Option<&str>) -> bool {
-        self.inflight.load(Ordering::Relaxed) < MAX_INFLIGHT_PER_ACCOUNT
+        self.inflight.load(Ordering::Relaxed) < max_inflight()
             && self.eligible(now, model_key)
     }
 
@@ -342,7 +355,7 @@ pub fn pick_slot(
 pub fn pinned_reason(health: SlotHealth, wait: i64) -> String {
     if health.needs_reauth {
         "needs re-authorization".to_owned()
-    } else if health.inflight >= MAX_INFLIGHT_PER_ACCOUNT {
+    } else if health.inflight >= max_inflight() {
         format!("is at its concurrency cap ({} in flight)", health.inflight)
     } else {
         format!("is cooling down for {wait}s")
@@ -670,8 +683,9 @@ impl Pool {
             match self.client_for(idx).await {
                 Ok(client) => {
                     // Selection and client bootstrap can race with another request.
+                    let cap = max_inflight();
                     if self.slots[idx].inflight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n < MAX_INFLIGHT_PER_ACCOUNT).then_some(n + 1)
+                        (n < cap).then_some(n + 1)
                     }).is_err() {
                         continue;
                     }
@@ -3009,7 +3023,7 @@ mod tests {
         *slot.client.write().await = Some(Arc::new(Client::Profile(profile)));
         let acquire = || pool.acquire(None, &[0], Some("gemini-task-neon"));
         let mut leases = Vec::new();
-        for _ in 0..MAX_INFLIGHT_PER_ACCOUNT {
+        for _ in 0..max_inflight() {
             leases.push(acquire().await.unwrap());
         }
         let next = acquire();
@@ -3019,7 +3033,7 @@ mod tests {
         drop(leases.pop());
         let lease = tokio::time::timeout(short, next).await.unwrap().unwrap();
         assert_eq!(lease.idx, 1);
-        assert_eq!(slot.inflight.load(Ordering::Relaxed), MAX_INFLIGHT_PER_ACCOUNT);
+        assert_eq!(slot.inflight.load(Ordering::Relaxed), max_inflight());
         slot.cooldown_until.store(crate::account::now_unix() + 60, Ordering::Relaxed);
         assert!(matches!(tokio::time::timeout(short, acquire()).await, Ok(Err(BridgeError::Quota(_)))));
     }
