@@ -599,6 +599,50 @@ fn action_card(text: &str, partial: bool) -> bool {
             || value.strip_prefix(base).is_some_and(|id| !id.contains(char::is_whitespace)))
 }
 
+/// Only the server's structured, one-time Dev pi_call card is eligible. A
+/// model-written URL or an unrelated connector cannot request approval.
+pub struct Confirmation {
+    pub name: String,
+    pub arguments: Value,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+fn pi_card<'a>(g: &'a Value, turn: &str) -> Option<(&'a str, &'a str, Value)> {
+    let r = &g["turn"]["response"];
+    let url = answer_text(r).trim();
+    if !action_card(url, false) || r["finalResponse"] != true
+        || r["responseFailed"] == true || r["responseAborted"] == true
+        || g["turn"]["request"]["userSelectedFeatureMode"] != REMY
+        || r["featureModeInResponse"]["featureModeUsedInResponse"] != REMY
+    {
+        return None;
+    }
+    let [node] = r["selectedParsedResponse"]["constrainedChildren"].as_array()?.as_slice() else { return None };
+    let action = &node["variant"]["actionCard"];
+    let card = &action["remyConfirmationCard"];
+    if action["contentMetadata"]["tag"] != url || card["cardStyle"] != "CARD_STYLE_PERMISSION"
+        || card["headerText"] != "Gemini Task Dev"
+    {
+        return None;
+    }
+    for (group, choice) in [("groupedPrimaryActions", "Allow"), ("secondaryNeverGroupedActions", "Don't allow")] {
+        let [button] = card[group].as_array()?.as_slice() else { return None };
+        if button["labelText"] != choice || button["action"]["userQuery"] != choice
+            || button["disabled"] == true || button["hidden"] == true {
+            return None;
+        }
+    }
+    let [detail] = card["collapsedDetails"].as_array()?.as_slice() else { return None };
+    let lines = detail["bodyText"].as_str()?.trim()
+        .strip_prefix("* Tool: Pi call\n* Arguments: ")?;
+    let (args, fields) = lines.rsplit_once("\n* Name: ")?;
+    let (name, rest) = fields.split_once("\n* Request id: ")?;
+    let (id, owner) = rest.split_once("\n* Turn id: ")?;
+    let args: Value = serde_json::from_str(args).ok()?;
+    (owner == turn && !id.is_empty() && !id.contains(char::is_whitespace) && args.is_object())
+        .then_some((id, name, args))
+}
+
 fn thought_text(response: &Value) -> String {
     response["modelResponses"][0]["thoughts"]["thoughtSteps"]
         .as_array()
@@ -751,14 +795,14 @@ fn clean_event_detail(s: &str) -> String {
         .collect()
 }
 
-fn format_dev_event(line: &str) -> Option<String> {
-    let e: Value = serde_json::from_str(line).ok()?;
+fn format_dev_event(e: &Value) -> Option<String> {
     let phase = e["phase"].as_str()?;
     if phase != "start" && phase != "end" {
         return None;
     }
     let tool = e["tool"].as_str()?;
-    if tool.is_empty()
+    if matches!(tool, "pi_tools" | "pi_call")
+        || tool.is_empty()
         || tool.len() > 48
         || !tool.chars().all(|c| c.is_ascii_lowercase() || c == '_')
     {
@@ -821,8 +865,12 @@ impl DevEvents {
                         while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
                             let line = String::from_utf8_lossy(&pending[..pos]).to_string();
                             pending.drain(..=pos);
-                            if let Some(text) = format_dev_event(&line) {
+                            let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                            // Pi renders its own tool calls. Keep progress for disconnect handling.
+                            if matches!(event["phase"].as_str(), Some("start" | "end")) {
                                 tool_seen.store(true, Ordering::Relaxed);
+                            }
+                            if let Some(text) = format_dev_event(&event) {
                                 let _ = tx.send(StreamItem::Text(text));
                             }
                         }
@@ -986,7 +1034,7 @@ pub async fn run_task(
         turn.prompt
     );
     let input_bytes = prompt.len();
-    let mut vars = request(&prompt, Some(app), &turn.mode)?;
+    let mut vars = request(&prompt, Some(app.clone()), &turn.mode)?;
     let req = &mut vars["input"]["request"];
     req["requestedThinkingLevel"] = json!(format!(
         "THINKING_LEVEL_{}",
@@ -1005,7 +1053,8 @@ pub async fn run_task(
     } else {
         Value::Null
     };
-    let client_turn = vars["input"]["clientTurnId"].clone();
+    let mut client_turn = vars["input"]["clientTurnId"].clone();
+    let mut decided = std::collections::HashSet::new();
     let tool_seen = Arc::new(AtomicBool::new(false));
     let mut events = match &tx {
         Some(t) => Some(DevEvents::start(&turn_id, t.clone(), tool_seen.clone())?),
@@ -1226,6 +1275,48 @@ pub async fn run_task(
                     "Task stream changed conversation or request".into(),
                 ));
             }
+            if g["phase"] == "COMPLETED" {
+                if let (Some(tx), Some((id, name, arguments))) = (&state.tx, pi_card(g, &turn_id)) {
+                    let cont = &g["conversationContinuationIdentifiers"];
+                    if decided.len() >= 16 || !decided.insert(id.to_owned())
+                        || !g["conversationId"].as_str().is_some_and(|s| s.starts_with("c_"))
+                        || cont["conversationId"] != g["conversationId"] || cont["fpHistoryVersion"].is_null()
+                    {
+                        break;
+                    }
+                    // Keep the original MCP socket and turn ID alive. Only the
+                    // choice goes upstream, never the original command again.
+                    let (reply, decision) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(StreamItem::Confirmation(Confirmation {
+                        name: name.into(), arguments, reply,
+                    }));
+                    let Ok(allowed) = decision.await else { break };
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(BridgeError::Cancelled);
+                    }
+                    let choice = if allowed { "Allow" } else { "Don't allow" };
+                    let mut next = request(choice, Some(app.clone()), &turn.mode)?;
+                    client_turn = next["input"]["clientTurnId"].clone();
+                    let req = &mut next["input"]["request"];
+                    req["identifiers"] = json!({"conversationId":g["conversationId"],"fpHistoryVersion":cont["fpHistoryVersion"]});
+                    req["requestedThinkingLevel"] = json!(format!("THINKING_LEVEL_{}",turn.effort.to_uppercase()));
+                    req["enableTokenStreaming"] = json!(false);
+                    state.chat = g["conversationId"].clone();
+                    state.request = Value::Null;
+                    state.thought.clear();
+                    state.sent.clear();
+                    if let Ok(mut resume) = state.resume.lock() {
+                        *resume = None;
+                    }
+                    let (_, event, updated) = tokio::select! {
+                        res = session.task_fold(next, state, observe_task) => res?,
+                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                    };
+                    e = event;
+                    state = updated;
+                    continue;
+                }
+            }
             if g["phase"] != "RESUMABLE" {
                 break;
             }
@@ -1387,7 +1478,7 @@ pub fn save_task_reply(
     // client error must not trigger another attempt or penalize this account.
     if action_card(&reply.text, false) {
         return Err(BridgeError::InvalidRequest(
-            "Gemini Task is waiting for confirmation in the existing chat. Check Gemini Task Dev permissions before continuing. This Pi turn has ended.".into(),
+            "Gemini Task needs confirmation. No supported live Pi decision was available. Check the existing chat and the gemini-task-confirm extension. The Pi turn has ended. Verify previous actions before continuing.".into(),
         ));
     }
     Ok(())
@@ -1670,6 +1761,38 @@ mod tests {
         // Non-Task empty reply -> rejected even with cancel
         let non_remy = remy_turn("", "FEATURE_MODE_CLASSIC");
         assert!(classify_final_snapshot(&non_remy, &non_remy["turn"], &non_remy["turn"]["response"], "", true, true).is_err());
+    }
+
+    #[test]
+    fn native_pi_events_do_not_duplicate_text() {
+        for tool in ["pi_tools", "pi_call", "bash"] {
+            for phase in ["start", "end"] {
+                let event = json!({"phase":phase,"tool":tool,"detail":"test"});
+                assert_eq!(format_dev_event(&event).is_some(), tool == "bash");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_structured_card_for_this_turn_can_ask_pi() {
+        let url = "https://googleusercontent.com/action_card_content/test";
+        let card = json!({
+            "headerText":"Gemini Task Dev", "cardStyle":"CARD_STYLE_PERMISSION",
+            "groupedPrimaryActions":[{"labelText":"Allow","action":{"userQuery":"Allow"}}],
+            "secondaryNeverGroupedActions":[{"labelText":"Don't allow","action":{"userQuery":"Don't allow"}}],
+            "collapsedDetails":[{"bodyText":"* Tool: Pi call\n* Arguments: {\"path\":\"sample\"}\n* Name: read\n* Request id: test\n* Turn id: source\n"}]
+        });
+        let mut g = json!({"turn":{"request":{"userSelectedFeatureMode":REMY},"response":{
+            "featureModeInResponse":{"featureModeUsedInResponse":REMY},"finalResponse":true,
+            "modelResponses":[{"textResponse":{"text":format!(" \n\n{url}")}}],
+            "selectedParsedResponse":{"constrainedChildren":[{"variant":{"actionCard":{
+                "contentMetadata":{"tag":url},"remyConfirmationCard":card}}}]}
+        }}});
+        assert_eq!(pi_card(&g, "source"), Some(("test", "read", json!({"path":"sample"}))));
+        assert!(pi_card(&g, "other").is_none());
+        let node = &mut g["turn"]["response"]["selectedParsedResponse"]["constrainedChildren"][0];
+        node["variant"]["actionCard"]["remyConfirmationCard"]["groupedPrimaryActions"][0]["action"]["userQuery"] = json!("Always allow");
+        assert!(pi_card(&g, "source").is_none());
     }
 
     #[test]
