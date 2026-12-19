@@ -110,20 +110,23 @@ impl Session {
         let unknown = || {
             BridgeError::TaskIndeterminate("Profile Task disconnected. Check the original conversation before continuing. Do not replay.".into())
         };
-        let result = tokio::task::spawn_blocking(move || {
-            let (n, event) =
-                super::super::transport::task_result(std::io::BufReader::new(read), &mut |g| {
-                    observe(&mut state, g)
-                })?;
-            Ok::<_, BridgeError>((n, event, state))
+        let (result, state) = tokio::task::spawn_blocking(move || {
+            let result = super::super::transport::task_result(std::io::BufReader::new(read), &mut |g| {
+                observe(&mut state, g)
+            });
+            (result, state)
         })
         .await
-        .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
-        if !child.wait().await.is_ok_and(|s| s.success()) {
-            return Err(unknown());
+        // A truncated JSON array may already have yielded a validated resume
+        // token. Keep that state, never a partial answer or the original prompt.
+        if let Ok((n, event)) = result {
+            if child.wait().await.is_ok_and(|s| s.success()) {
+                return Ok((n, event, state));
+            }
         }
-        Ok(result)
+        tracing::warn!("Profile Task stream interrupted");
+        Ok((0, Value::Null, state))
     }
 }
 
