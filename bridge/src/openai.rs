@@ -205,11 +205,15 @@ impl Slot {
     }
 
     fn usable_for(&self, now: i64, model_key: Option<&str>) -> bool {
+        self.inflight.load(Ordering::Relaxed) < MAX_INFLIGHT_PER_ACCOUNT
+            && self.eligible(now, model_key)
+    }
+
+    fn eligible(&self, now: i64, model_key: Option<&str>) -> bool {
         let auth_blocked = self.needs_reauth.load(Ordering::Relaxed)
             && self.reauth_retry_after.load(Ordering::Relaxed) > now;
         !auth_blocked
             && self.cooldown_until.load(Ordering::Relaxed) <= now
-            && self.inflight.load(Ordering::Relaxed) < MAX_INFLIGHT_PER_ACCOUNT
             && self.model_blocked_until(now, model_key).is_none()
     }
 
@@ -441,6 +445,7 @@ struct Pool {
     backend: Backend,
     profile: String,
     slots: Vec<Arc<Slot>>,
+    released: tokio::sync::Notify,
     /// Conversation fingerprint -> (slot index, expiry). Keeps a follow-up on the
     /// account that owns the live temporary-chat thread so `plan_continuation`
     /// can still hit instead of resending the whole history.
@@ -467,6 +472,7 @@ impl Pool {
             backend,
             profile,
             slots,
+            released: tokio::sync::Notify::new(),
             affinity: Mutex::new(HashMap::new()),
             cursor: AtomicUsize::new(0),
             quota_sig: SignatureCache::default(),
@@ -603,11 +609,15 @@ impl Pool {
         model_key: Option<&str>,
     ) -> Result<Lease, BridgeError> {
         let mut exclude = exclude.to_vec();
-        if model_key.and_then(crate::web::task::task_mode).is_none(){
+        let task = model_key.and_then(crate::web::task::task_mode).is_some();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        if !task {
             exclude.extend(self.slots.iter().enumerate().filter(|(_,slot)|slot.route.get().is_some()).map(|(i,_)|i));
         }
         let mut first_error: Option<BridgeError> = None;
         loop {
+            // Register before selection so a concurrent release cannot be missed.
+            let released = self.released.notified();
             let pick = self.pick(fp, &exclude, model_key);
             let idx = match pick {
                 Pick::Serve(idx) => idx,
@@ -619,6 +629,15 @@ impl Pool {
                         idx + 1,
                         pinned_reason(reason, wait)
                     )));
+                }
+                Pick::Cooling(_) if task && self.slots.iter().enumerate().any(|(i, slot)| {
+                    !exclude.contains(&i) && slot.eligible(crate::account::now_unix(), model_key)
+                }) => {
+                    // Only wait before dispatch. Pi tool results resume without acquiring.
+                    tokio::time::timeout_at(deadline, released).await.map_err(|_| {
+                        BridgeError::Quota("Task concurrency limit reached. Waited 90s for a free slot. Request was not sent.".into())
+                    })?;
+                    continue;
                 }
                 Pick::Cooling(wait) => {
                     return Err(first_error.unwrap_or_else(|| {
@@ -636,7 +655,12 @@ impl Pool {
             };
             match self.client_for(idx).await {
                 Ok(client) => {
-                    self.slots[idx].inflight.fetch_add(1, Ordering::Relaxed);
+                    // Selection and client bootstrap can race with another request.
+                    if self.slots[idx].inflight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < MAX_INFLIGHT_PER_ACCOUNT).then_some(n + 1)
+                    }).is_err() {
+                        continue;
+                    }
                     self.cursor.store(idx + 1, Ordering::Relaxed);
                     return Ok(Lease {
                         pool: Arc::clone(self),
@@ -672,7 +696,13 @@ impl Pool {
     /// this account; other models stay usable without waiting 30 minutes.
     fn release_with_models(&self, idx: usize, err: Option<&BridgeError>, model_keys: &[String]) {
         let slot = &self.slots[idx];
-        slot.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.record_outcome(idx, err, model_keys);
+        slot.inflight.fetch_sub(1, Ordering::Release);
+        self.released.notify_waiters();
+    }
+
+    fn record_outcome(&self, idx: usize, err: Option<&BridgeError>, model_keys: &[String]) {
+        let slot = &self.slots[idx];
         let now = crate::account::now_unix();
         let Some(err) = err else {
             slot.failures.store(0, Ordering::Relaxed);
@@ -2948,6 +2978,31 @@ mod tests {
         assert_eq!(retry_after(&canned, 0, &[], 1, 3), Retry::Stop);
         assert_eq!(cooldown_for(&canned, 0), 0, "must stay retryable");
         assert_eq!(canned.http_status(), 502);
+    }
+
+    #[tokio::test]
+    async fn saturated_task_waits_for_its_account_without_dispatch_or_rotation() {
+        let pool = Pool::new(Backend::Web, "test".into(), vec!["a".into(), "b".into()]);
+        let slot = &pool.slots[1];
+        let profile = serde_json::from_value(json!({
+            "account":"test","profile":"test","proxy":"test","pid":1,"started":"test"
+        })).unwrap();
+        *slot.client.write().await = Some(Arc::new(Client::Profile(profile)));
+        let acquire = || pool.acquire(None, &[0], Some("gemini-task-neon"));
+        let mut leases = Vec::new();
+        for _ in 0..MAX_INFLIGHT_PER_ACCOUNT {
+            leases.push(acquire().await.unwrap());
+        }
+        let next = acquire();
+        tokio::pin!(next);
+        let short = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, &mut next).await.is_err());
+        drop(leases.pop());
+        let lease = tokio::time::timeout(short, next).await.unwrap().unwrap();
+        assert_eq!(lease.idx, 1);
+        assert_eq!(slot.inflight.load(Ordering::Relaxed), MAX_INFLIGHT_PER_ACCOUNT);
+        slot.cooldown_until.store(crate::account::now_unix() + 60, Ordering::Relaxed);
+        assert!(matches!(tokio::time::timeout(short, acquire()).await, Ok(Err(BridgeError::Quota(_)))));
     }
 
     #[test]

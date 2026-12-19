@@ -347,11 +347,18 @@ cd ..
 
 ```bash
 curl -fsS http://127.0.0.1:8082/health |
-  jq '.accounts[] | {task_profile, ready, needs_reauth, inflight}'
+  jq '.accounts[] | {task_profile, ready, needs_reauth, inflight, cooldown_secs, model_cooldowns}'
 ```
 
 Для изолированного слота ожидаются `task_profile=true`, `ready=true` и
 `needs_reauth=false`. Общий статус `ok` возможен, даже если доступен лишь один слот.
+
+При `inflight=4` все четыре места аккаунта заняты. Если подходящие аккаунты
+заняты, новый ход Task ждёт освобождения места до 90 секунд. После таймаута
+мост возвращает 429 с сообщением `Task concurrency limit reached`. Такой запрос
+ещё не отправлялся в Gemini. Привязанная сессия ждёт свой аккаунт. Ответы Pi
+на вызовы инструментов проходят без нового места. Ограничения аккаунта и модели
+отражаются отдельно в `cooldown_secs` и `model_cooldowns`.
 
 Запустите Pi с Neon из шага 7. Попросите вызвать только `pi_tools` и назвать один
 доступный инструмент. Завершите Pi, выполните `pi -c` из того же каталога и попросите
