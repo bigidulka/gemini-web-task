@@ -524,11 +524,11 @@ fn resume_with_token(client_turn: &Value, token: &str) -> Value {
         "isAgentDirectMessage":false,"includeClientMutatingOps":false})
 }
 
-const TASK_MAX_UNAVAILABLE_REATTACHES: u32 = 6;
-const TASK_MAX_UNAVAILABLE_ELAPSED: Duration = Duration::from_secs(120);
+const TASK_MAX_UNAVAILABLE_REATTACHES: u32 = 12;
+const TASK_MAX_UNAVAILABLE_ELAPSED: Duration = Duration::from_secs(180);
 
 fn unavailable_backoff(attempt: u32) -> Duration {
-    let secs = [1u64, 2, 4, 8, 15, 30]
+    let secs = [1u64, 2, 3, 5, 8, 10, 15, 15, 20, 20, 30, 30]
         .get(attempt as usize)
         .copied()
         .unwrap_or(30);
@@ -1326,6 +1326,13 @@ pub async fn run_task(
                     state = updated;
                     continue;
                 }
+            }
+            if g["phase"] == "HANDED_OFF" && error_resume_token(&e, &resume_shared).is_some() {
+                // Google handed the live subscription to another backend shard during a
+                // reattach. Re-subscribe with the same resumeToken instead of failing
+                // with "incomplete, empty or non-Task reply".
+                e = Value::Null;
+                continue;
             }
             if g["phase"] != "RESUMABLE" {
                 break;

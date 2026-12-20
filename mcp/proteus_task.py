@@ -121,6 +121,8 @@ RUN_STREAM_JS = r"""async ({expected,operation,body,model,binding})=>{
     } catch(e){
         flush();
         send({done:true, stage:"stream", err:`Task stream error: ${String(e&&e.message||e)}`});
+    } finally {
+        try { delete window[binding]; } catch {}
     }
 }"""
 
