@@ -189,13 +189,17 @@ fn stream_cut(
     chat::cut_point(text, stop, max_chars)
 }
 
-/// Caller-facing aliases → the account's own web model names.
-fn alias_model(name: &str) -> String {
+/// Caller-facing aliases → the account's own web model names (bidirectional).
+fn alias_models(name: &str) -> &'static [&'static str] {
     match name {
-        "gemini-4-neon" => "gemini-neon".into(),
-        "gemini-4-carbon" => "gemini-carbon".into(),
-        "gemini-hydrogen" => "gemini-4-hydrogen".into(),
-        other => other.to_owned(),
+        "gemini-4-neon" => &["gemini-neon"],
+        "gemini-neon" => &["gemini-4-neon"],
+        "gemini-4-carbon" => &["gemini-carbon"],
+        "gemini-carbon" => &["gemini-4-carbon"],
+        "gemini-hydrogen" => &["gemini-4-hydrogen", "gemini-auto"],
+        "gemini-4-hydrogen" => &["gemini-hydrogen", "gemini-auto"],
+        "gemini-auto" => &["gemini-4-hydrogen", "gemini-hydrogen"],
+        _ => &[],
     }
 }
 
@@ -421,11 +425,12 @@ impl WebClient {
         if let Some(m) = models.iter().find(|m| m.matches(&base)) {
             return Ok((m.clone(), effort));
         }
-        // Legacy callers say `gemini-4-neon` while the account's own model list
-        // may still call that mode `gemini-neon`.
-        let aliased = alias_model(&base);
-        if let Some(m) = models.iter().find(|m| m.matches(&aliased)) {
-            return Ok((m.clone(), effort));
+        // Callers may use either short (`gemini-neon`, `gemini-carbon`, `gemini-hydrogen`)
+        // or catalog (`gemini-4-neon`, `gemini-4-carbon`, `gemini-auto`) names.
+        for aliased in alias_models(&base) {
+            if let Some(m) = models.iter().find(|m| m.matches(aliased)) {
+                return Ok((m.clone(), effort));
+            }
         }
         Err(BridgeError::ModelNotFound(raw.to_owned()))
     }
@@ -1254,5 +1259,15 @@ mod tests {
         let delta = chat::build_delta_prompt(&req, &req.messages[2..]);
         assert!(delta.starts_with("## TOOL RESULT (read, call_1)\nversion = 0.1.0"));
         assert!(delta.contains("[[CONTINUE]]"));
+    }
+
+    #[test]
+    fn alias_models_maps_short_and_catalog_names_bidirectionally() {
+        assert!(alias_models("gemini-neon").contains(&"gemini-4-neon"));
+        assert!(alias_models("gemini-carbon").contains(&"gemini-4-carbon"));
+        assert!(alias_models("gemini-hydrogen").contains(&"gemini-auto"));
+        assert!(alias_models("gemini-4-hydrogen").contains(&"gemini-auto"));
+        assert!(alias_models("gemini-4-neon").contains(&"gemini-neon"));
+        assert!(alias_models("gemini-4-carbon").contains(&"gemini-carbon"));
     }
 }

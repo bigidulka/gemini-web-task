@@ -299,7 +299,7 @@ def watch() -> int:
 
     stamp = STATE_DIR / "task-profile-watch.last-restart"
     now = time.time()
-    if stamp.exists() and now - stamp.stat().st_mtime < 180:
+    if not route_changed and stamp.exists() and now - stamp.stat().st_mtime < 180:
         log("bridge restart throttled (last restart <180s ago)")
         return 0
     stamp.write_text(str(int(now)))

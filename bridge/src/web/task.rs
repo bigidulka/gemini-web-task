@@ -648,6 +648,66 @@ fn pi_card<'a>(g: &'a Value, turn: &str) -> Option<(&'a str, &'a str, Value)> {
         .then_some((id, name, args))
 }
 
+/// Detects a Google permission card for a direct Dev MCP tool (`bash`, `write`,
+/// `edit`, `job_start`, `agent_start`, etc.) that the model tried to call during a
+/// Pi-relayed turn (`turn_id` starts with `ap`/`cp`). Direct tools are forbidden on
+/// Pi turns (the Dev gateway would reject them anyway), so declining the card
+/// immediately lets Gemini Task recover via `pi_tools` / `pi_call` instead of
+/// failing the whole turn with "Gemini Task needs confirmation".
+fn forbidden_direct_card(g: &Value, turn: &str) -> Option<String> {
+    if !(turn.starts_with("ap") || turn.starts_with("cp")) {
+        return None;
+    }
+    let r = &g["turn"]["response"];
+    let url = answer_text(r).trim();
+    if !action_card(url, false)
+        || r["finalResponse"] != true
+        || r["responseFailed"] == true
+        || r["responseAborted"] == true
+        || g["turn"]["request"]["userSelectedFeatureMode"] != REMY
+        || r["featureModeInResponse"]["featureModeUsedInResponse"] != REMY
+    {
+        return None;
+    }
+    let [node] = r["selectedParsedResponse"]["constrainedChildren"]
+        .as_array()?
+        .as_slice()
+    else {
+        return None;
+    };
+    let action = &node["variant"]["actionCard"];
+    let card = &action["remyConfirmationCard"];
+    if action["contentMetadata"]["tag"] != url
+        || card["cardStyle"] != "CARD_STYLE_PERMISSION"
+        || card["headerText"] != "Gemini Task Dev"
+    {
+        return None;
+    }
+    let has_decline = card["secondaryNeverGroupedActions"]
+        .as_array()?
+        .iter()
+        .any(|b| {
+            b["action"]["userQuery"] == "Don't allow"
+                && b["disabled"] != true
+                && b["hidden"] != true
+        });
+    if !has_decline {
+        return None;
+    }
+    let [detail] = card["collapsedDetails"].as_array()?.as_slice() else {
+        return None;
+    };
+    let body = detail["bodyText"].as_str()?;
+    // Never auto-decline a real `pi_call` card.
+    if body.trim_start().starts_with("* Tool: Pi call\n") {
+        return None;
+    }
+    if !body.contains(&format!("* Turn id: {turn}")) {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
 fn thought_text(response: &Value) -> String {
     response["modelResponses"][0]["thoughts"]["thoughtSteps"]
         .as_array()
@@ -1326,6 +1386,52 @@ pub async fn run_task(
                     state = updated;
                     continue;
                 }
+                if let Some(card_tag) = forbidden_direct_card(g, &turn_id) {
+                    let cont = &g["conversationContinuationIdentifiers"];
+                    if decided.len() >= 16
+                        || !decided.insert(format!("direct:{card_tag}"))
+                        || !g["conversationId"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("c_"))
+                        || cont["conversationId"] != g["conversationId"]
+                        || cont["fpHistoryVersion"].is_null()
+                    {
+                        break;
+                    }
+                    tracing::warn!(
+                        conversation_id = %g["conversationId"],
+                        "Task requested forbidden direct Dev tool on Pi turn; auto-declining and steering to pi_call"
+                    );
+                    let steer = format!(
+                        "Don't allow\n\n[Direct @Gemini Task Dev tools like bash/write/edit/job_start are forbidden on this Pi turn. Use only pi_tools(turn_id=\"{turn_id}\") and pi_call(turn_id=\"{turn_id}\", name=..., request_id=..., arguments={{...}}) to run local tools.]"
+                    );
+                    let mut next = request(&steer, Some(app.clone()), &turn.mode)?;
+                    client_turn = next["input"]["clientTurnId"].clone();
+                    let req = &mut next["input"]["request"];
+                    req["identifiers"] = json!({
+                        "conversationId": g["conversationId"],
+                        "fpHistoryVersion": cont["fpHistoryVersion"]
+                    });
+                    req["requestedThinkingLevel"] = json!(format!(
+                        "THINKING_LEVEL_{}",
+                        turn.effort.to_uppercase()
+                    ));
+                    req["enableTokenStreaming"] = json!(false);
+                    state.chat = g["conversationId"].clone();
+                    state.request = Value::Null;
+                    state.thought.clear();
+                    state.sent.clear();
+                    if let Ok(mut resume) = state.resume.lock() {
+                        *resume = None;
+                    }
+                    let (_, event, updated) = tokio::select! {
+                        res = session.task_fold(next, state, observe_task) => res?,
+                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                    };
+                    e = event;
+                    state = updated;
+                    continue;
+                }
             }
             if g["phase"] == "HANDED_OFF" && error_resume_token(&e, &resume_shared).is_some() {
                 // Google handed the live subscription to another backend shard during a
@@ -1810,6 +1916,37 @@ mod tests {
         let node = &mut g["turn"]["response"]["selectedParsedResponse"]["constrainedChildren"][0];
         node["variant"]["actionCard"]["remyConfirmationCard"]["groupedPrimaryActions"][0]["action"]["userQuery"] = json!("Always allow");
         assert!(pi_card(&g, "source").is_none());
+    }
+
+    #[test]
+    fn forbidden_direct_card_detects_dev_bash_on_pi_turn_only() {
+        let url = "http://googleusercontent.com/action_card_content/direct-bash";
+        let card = json!({
+            "headerText": "Gemini Task Dev",
+            "cardStyle": "CARD_STYLE_PERMISSION",
+            "groupedPrimaryActions": [{"labelText": "Always allow", "action": {"userQuery": "Always allow"}}],
+            "secondaryNeverGroupedActions": [{"labelText": "Don't allow", "action": {"userQuery": "Don't allow"}}],
+            "collapsedDetails": [{"bodyText": "* Cwd: /tmp\n* Turn id: cpdaa8cb2baa6435eda42caed361ff08\n* Command: ls\n"}]
+        });
+        let g = json!({"turn":{"request":{"userSelectedFeatureMode":REMY},"response":{
+            "featureModeInResponse":{"featureModeUsedInResponse":REMY},"finalResponse":true,
+            "modelResponses":[{"textResponse":{"text":format!(" \n\n{url}")}}],
+            "selectedParsedResponse":{"constrainedChildren":[{"variant":{"actionCard":{
+                "contentMetadata":{"tag":url},"remyConfirmationCard":card}}}]}
+        }}});
+        assert_eq!(
+            forbidden_direct_card(&g, "cpdaa8cb2baa6435eda42caed361ff08").as_deref(),
+            Some(url)
+        );
+        // Non-Pi turn (no `ap`/`cp` prefix) must never be auto-declined.
+        assert!(forbidden_direct_card(&g, "a1daa8cb2baa6435eda42caed361ff08").is_none());
+        // Mismatched turn id must never be auto-declined.
+        assert!(forbidden_direct_card(&g, "cp000000000000000000000000000000").is_none());
+        // Real `pi_call` card must never be auto-declined.
+        let mut pi_g = g.clone();
+        pi_g["turn"]["response"]["selectedParsedResponse"]["constrainedChildren"][0]["variant"]["actionCard"]["remyConfirmationCard"]["collapsedDetails"][0]["bodyText"] =
+            json!("* Tool: Pi call\n* Arguments: {}\n* Name: bash\n* Request id: r1\n* Turn id: cpdaa8cb2baa6435eda42caed361ff08\n");
+        assert!(forbidden_direct_card(&pi_g, "cpdaa8cb2baa6435eda42caed361ff08").is_none());
     }
 
     #[test]
