@@ -49,7 +49,7 @@ def tool(tool_name, description, required=(), **optional):
         "name": tool_name,
         "annotations": {
             "readOnlyHint": tool_name
-            in {"pi_tools", "list", "read", "grep", "skill_list", "skill_read"}
+            in {"pi_tools", "pi_call", "list", "read", "grep", "skill_list", "skill_read"}
         },
         "description": description,
         "inputSchema": {
