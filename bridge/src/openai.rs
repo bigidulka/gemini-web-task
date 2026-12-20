@@ -474,7 +474,12 @@ pub fn cooldown_model_key(raw: &str) -> String {
     match base.trim().to_ascii_lowercase().as_str() {
         "gemini-4-neon" | "gemini-neon" => "gemini-neon".into(),
         "gemini-4-carbon" | "gemini-carbon" => "gemini-carbon".into(),
-        "gemini-hydrogen" | "gemini-4-hydrogen" | "gemini-auto" => "gemini-4-hydrogen".into(),
+        "gemini-helium" | "gemini-4-helium" | "gemini-hydrogen" | "gemini-4-hydrogen" | "gemini-auto" => {
+            "gemini-4-hydrogen".into()
+        }
+        "gemini-task-helium" | "gemini-task-hydrogen" | "gemini-task" => {
+            "gemini-task-helium".into()
+        }
         other => other.to_owned(),
     }
 }
@@ -2157,8 +2162,18 @@ async fn task_chat_completions(
         };
         excluded.extend((0..state.pool.len()).filter(|i| *i != idx));
         state.pool.note_affinity(Some(fp), idx);
-    } else if mode=="neon" && state.pool.slots.iter().any(|s|s.route.get().is_some()) {
-        excluded.extend(state.pool.slots.iter().enumerate().filter(|(_,s)|s.route.get().is_none()).map(|(i,_)|i));
+    } else if state.pool.slots.iter().any(|s| s.route.get().is_some()) {
+        // When verified Ultra Task profiles are configured, route ALL Task modes
+        // (helium/hydrogen, neon, carbon) to them instead of leaking to free web slots.
+        excluded.extend(
+            state
+                .pool
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.route.get().is_none())
+                .map(|(i, _)| i),
+        );
     }
     let model_key = cooldown_model_key(&body.model);
     let lease = match state

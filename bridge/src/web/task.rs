@@ -31,15 +31,20 @@ pub const DEFAULT_VERIFIED_URL: &str = "https://example.com/dev/mcp";
 
 pub fn task_mode(model: &str) -> Option<&'static str> {
     match model.trim().to_ascii_lowercase().as_str() {
-        "gemini-task-hydrogen" | "gemini-task" => Some("hydrogen"),
+        "gemini-task-helium" | "gemini-task-hydrogen" | "gemini-task" => Some("helium"),
         "gemini-task-neon" => Some("neon"),
         "gemini-task-carbon" => Some("carbon"),
         _ => None,
     }
 }
 
-pub fn task_model_ids() -> [&'static str; 3] {
-    ["gemini-task-hydrogen", "gemini-task-neon", "gemini-task-carbon"]
+pub fn task_model_ids() -> [&'static str; 4] {
+    [
+        "gemini-task-helium",
+        "gemini-task-hydrogen",
+        "gemini-task-neon",
+        "gemini-task-carbon",
+    ]
 }
 
 pub fn task_mode_from_model(model: &str) -> Option<&'static str> {
@@ -415,15 +420,15 @@ pub(crate) fn app_mention(servers: &[Value], url: &str) -> Result<Value, BridgeE
 }
 
 fn request(prompt: &str, app: Option<Value>, mode: &str) -> Result<Value, BridgeError> {
-    let category = match mode {
-        "hydrogen" => "MODE_CATEGORY_FAST",
-        "neon" => "MODE_CATEGORY_PRO",
-        "carbon" => "MODE_CATEGORY_ULTRA",
+    let (category, catalog_suffix) = match mode {
+        "helium" | "hydrogen" => ("MODE_CATEGORY_FAST", "hydrogen"),
+        "neon" => ("MODE_CATEGORY_PRO", "neon"),
+        "carbon" => ("MODE_CATEGORY_ULTRA", "carbon"),
         _ => return Err(BridgeError::InvalidRequest("unknown Task model".into())),
     };
     let model = wire::WC_CATALOG
         .iter()
-        .find(|m| m.0.strip_prefix("gemini-4-") == Some(mode))
+        .find(|m| m.0.strip_prefix("gemini-4-") == Some(catalog_suffix))
         .ok_or_else(|| BridgeError::ModelNotFound(mode.into()))?;
     let turn = format!("client:chat:{}", uuid::Uuid::new_v4());
     let mut req = json!({
@@ -1789,7 +1794,9 @@ mod tests {
     #[test]
     fn modes_and_effort_map() {
         assert_eq!(task_mode("gemini-task-neon"), Some("neon"));
-        assert_eq!(task_mode("gemini-task"), Some("hydrogen"));
+        assert_eq!(task_mode("gemini-task-helium"), Some("helium"));
+        assert_eq!(task_mode("gemini-task-hydrogen"), Some("helium"));
+        assert_eq!(task_mode("gemini-task"), Some("helium"));
         assert_eq!(task_mode("gemini-neon"), None);
         assert_eq!(parse_effort(Some("extended")), "extended");
         assert_eq!(parse_effort(Some("high")), "extended");

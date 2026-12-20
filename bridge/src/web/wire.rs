@@ -137,7 +137,8 @@ pub fn merge_wc_catalog(models: &mut Vec<WebModel>) {
             name == *cat_name
                 || display == cat_disp_low
                 || desc == cat_disp_low
-                || (name == "gemini-auto" && *cat_name == "gemini-4-hydrogen")
+                || (matches!(name.as_str(), "gemini-auto" | "gemini-helium" | "gemini-4-helium" | "gemini-гелий")
+                    && *cat_name == "gemini-4-hydrogen")
                 || (name == "gemini-neon" && *cat_name == "gemini-4-neon")
                 || (name == "gemini-carbon" && *cat_name == "gemini-4-carbon")
         }) {

@@ -76,7 +76,7 @@ pub fn build_fava_request(
 pub fn mode_category(model: &WebModel) -> i64 {
     let name =
         format!("{} {} {}", model.name, model.model_id, model.display_name).to_ascii_lowercase();
-    if name.contains("hydrogen") || name.contains("auto") {
+    if name.contains("hydrogen") || name.contains("helium") || name.contains("auto") {
         4
     } else {
         3

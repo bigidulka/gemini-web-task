@@ -196,9 +196,11 @@ fn alias_models(name: &str) -> &'static [&'static str] {
         "gemini-neon" => &["gemini-4-neon"],
         "gemini-4-carbon" => &["gemini-carbon"],
         "gemini-carbon" => &["gemini-4-carbon"],
-        "gemini-hydrogen" => &["gemini-4-hydrogen", "gemini-auto"],
-        "gemini-4-hydrogen" => &["gemini-hydrogen", "gemini-auto"],
-        "gemini-auto" => &["gemini-4-hydrogen", "gemini-hydrogen"],
+        "gemini-helium" => &["gemini-4-helium", "gemini-4-hydrogen", "gemini-hydrogen", "gemini-auto"],
+        "gemini-4-helium" => &["gemini-helium", "gemini-4-hydrogen", "gemini-hydrogen", "gemini-auto"],
+        "gemini-hydrogen" => &["gemini-helium", "gemini-4-hydrogen", "gemini-auto"],
+        "gemini-4-hydrogen" => &["gemini-helium", "gemini-hydrogen", "gemini-auto"],
+        "gemini-auto" => &["gemini-helium", "gemini-4-hydrogen", "gemini-hydrogen"],
         _ => &[],
     }
 }
@@ -1265,6 +1267,7 @@ mod tests {
     fn alias_models_maps_short_and_catalog_names_bidirectionally() {
         assert!(alias_models("gemini-neon").contains(&"gemini-4-neon"));
         assert!(alias_models("gemini-carbon").contains(&"gemini-4-carbon"));
+        assert!(alias_models("gemini-helium").contains(&"gemini-auto"));
         assert!(alias_models("gemini-hydrogen").contains(&"gemini-auto"));
         assert!(alias_models("gemini-4-hydrogen").contains(&"gemini-auto"));
         assert!(alias_models("gemini-4-neon").contains(&"gemini-neon"));
