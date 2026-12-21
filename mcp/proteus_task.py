@@ -59,6 +59,53 @@ CATALOG_JS = r"""async expected => {
     return {err: authed ? "catalog" : "auth"};
 }"""
 
+QUOTA_JS = r"""async ({expected, signature, variables}) => {
+    if (location.origin !== "https://gemini.google.com") return {err: "auth"};
+    const deadline = Date.now() + 8000;
+    let authed = false;
+    while (Date.now() < deadline) {
+        const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
+            .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
+        const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
+        if (id) {
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id.toLowerCase()));
+            authed = Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+            break;
+        }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    if (!authed) return {err: "auth"};
+    const qs = `query_signature=${encodeURIComponent(signature)}&variables=${encodeURIComponent(variables)}`;
+    try {
+        const r = await fetch(`/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${qs}`, {
+            method: "GET",
+            credentials: "include",
+            headers: {"accept": "application/json"},
+            redirect: "error",
+            cache: "no-store"
+        });
+        if (r.status === 401 || r.status === 403) return {err: `auth:${r.status}`};
+        if (r.ok) {
+            const text = await r.text();
+            if (text.includes("getUsageInfo")) return {kind: "graphql", body: text};
+        }
+    } catch {}
+    try {
+        const r2 = await fetch("/usage?hl=en", {
+            method: "GET",
+            credentials: "include",
+            headers: {"accept": "text/html,application/xhtml+xml"},
+            redirect: "error",
+            cache: "no-store"
+        });
+        if (r2.status === 401 || r2.status === 403) return {err: `auth:${r2.status}`};
+        if (!r2.ok) return {err: `http:${r2.status}`};
+        return {kind: "html", body: await r2.text()};
+    } catch (e) {
+        return {err: `network:${String(e&&e.message||e)}`};
+    }
+}"""
+
 # Request-specific anti-CSRF value is consumed in the same page. Only the Task
 # response stream leaves it via CDP Runtime.addBinding push events — zero
 # Runtime.evaluate calls during streaming, avoiding Chromium's 100/min limit.
@@ -223,10 +270,32 @@ def main():
         or running["started_at"] != route["started"]
     ):
         raise RouteError("Profile must be revalidated")
-    if op not in ("catalog", "executeSubscription", "executeQuery"):
+    if op not in ("catalog", "quota", "executeSubscription", "executeQuery"):
         raise ValueError
     with closing(live_browser(meta)) as browser:
         STAGE = "page"
+        if op == "quota":
+            page = acquire_shared_page(browser, meta["id"], reload_page=False)
+            STAGE = "quota"
+            body = request.get("body") or {}
+            res = eval_with_retry(
+                page,
+                QUOTA_JS,
+                {
+                    "expected": route["account"],
+                    "signature": body.get("signature") or "",
+                    "variables": body.get("variables") or "{}",
+                },
+                timeout=20.0,
+            )
+            if not isinstance(res, dict) or res.get("err"):
+                err = res.get("err") if isinstance(res, dict) else "empty"
+                if isinstance(err, str) and err.startswith("auth"):
+                    STAGE = "identity"
+                    raise AuthError("Sign in to the assigned account")
+                raise WorkerError(f"Quota fetch failed ({err})")
+            print(json.dumps({"kind": res.get("kind"), "body": res.get("body", "")}))
+            return
         if op == "catalog":
             page = acquire_shared_page(browser, meta["id"], reload_page=False)
             STAGE = "catalog"

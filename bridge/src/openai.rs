@@ -69,7 +69,8 @@ impl Client {
     async fn fetch_quota(&self, sig_cache: &SignatureCache) -> Result<AccountQuota, BridgeError> {
         match self {
             Client::Web(w) => w.fetch_quota(sig_cache).await,
-            Client::Profile(_) | Client::Studio(_) => Err(BridgeError::Unavailable(
+            Client::Profile(p) => p.fetch_quota(sig_cache).await,
+            Client::Studio(_) => Err(BridgeError::Unavailable(
                 "quota inspection is only supported on the gemini-web backend".into(),
             )),
         }

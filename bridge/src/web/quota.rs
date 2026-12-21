@@ -28,6 +28,8 @@ const USAGE_QUERY_VARS: &str =
     r#"{"includeUsageLimits":true,"g1Request":{},"workspaceRequest":{}}"#;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+pub const USAGE_QUERY_VARS_JSON: &str = USAGE_QUERY_VARS;
+
 /// How long a fetched quota snapshot is served from memory before refreshing.
 pub const QUOTA_CACHE_TTL_SECS: i64 = 90;
 

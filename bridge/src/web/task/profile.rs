@@ -67,6 +67,50 @@ impl Profile {
         serde_json::from_slice(&output.stdout)
             .map_err(|_| BridgeError::Unavailable("Missing profile Task catalog".into()))
     }
+    pub async fn fetch_quota(
+        &self,
+        sig_cache: &crate::web::quota::SignatureCache,
+    ) -> Result<crate::web::quota::AccountQuota, BridgeError> {
+        let body = json!({
+            "signature": sig_cache.get(),
+            "variables": crate::web::quota::USAGE_QUERY_VARS_JSON,
+        });
+        let child = self.start("quota", body, Value::Null).await?;
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| BridgeError::Upstream("Profile quota timed out".into()))?
+        .map_err(|_| BridgeError::Unavailable("Profile quota worker failed".into()))?;
+        if !output.status.success() {
+            let code = output.status.code().unwrap_or(-1);
+            return Err(if code == 42 {
+                BridgeError::Auth("Profile quota auth error".into())
+            } else {
+                BridgeError::Upstream(format!("Profile quota worker exit {code}"))
+            });
+        }
+        let resp: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| BridgeError::Upstream("Profile quota invalid worker JSON".into()))?;
+        let now = crate::account::now_unix();
+        parse_profile_quota_payload(&resp, now)
+    }
+}
+
+pub(crate) fn parse_profile_quota_payload(
+    resp: &Value,
+    now: i64,
+) -> Result<crate::web::quota::AccountQuota, BridgeError> {
+    let kind = resp.get("kind").and_then(Value::as_str).unwrap_or("");
+    let raw = resp.get("body").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "graphql" => crate::web::quota::parse_graphql_response(raw, now),
+        "html" => crate::web::quota::parse_usage_html_preload(raw, now),
+        _ => Err(BridgeError::Upstream(
+            "Profile quota unexpected payload kind".into(),
+        )),
+    }
 }
 
 #[derive(Clone)]
@@ -170,4 +214,24 @@ async fn task_profile_preflight() {
     );
     assert!(!classify_final_snapshot(end, turn, r, text, false, false).unwrap());
     assert!(text.trim() == marker);
+}
+
+#[test]
+fn parse_profile_quota_payload_handles_graphql_and_rejects_unknown_kind() {
+    let raw = r#")]}'
+[{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{
+    "subscriptionTier":"TIER2",
+    "useOverageAiCredits":false,
+    "pools":[
+        {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.12,"remainingCredits":"880","gxu":{"windowRefreshesAt":"2026-12-20T23:00:00Z"}},
+        {"poolType":"GXU_WEEKLY","percentageUsed":0.25,"remainingCredits":"7500","gxu":{"windowRefreshesAt":"2026-12-26T00:00:00Z"}}
+    ]
+}}}}}}]"#;
+    let q = parse_profile_quota_payload(&json!({"kind": "graphql", "body": raw}), 1_797_700_000)
+        .expect("graphql quota payload");
+    assert_eq!(q.tier.as_deref(), Some("TIER2"));
+    assert_eq!(q.five_hour.as_ref().unwrap().used_percent, 12.0);
+    assert_eq!(q.five_hour.as_ref().unwrap().remaining_credits, Some(880));
+    assert_eq!(q.weekly.as_ref().unwrap().used_percent, 25.0);
+    assert!(parse_profile_quota_payload(&json!({"kind": "other", "body": ""}), 0).is_err());
 }
