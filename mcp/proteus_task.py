@@ -24,7 +24,21 @@ STATE_DIR = Path.home() / ".local/state/gemini-unified-bridge"
 
 CATALOG_JS = r"""async expected => {
     if (location.origin !== "https://gemini.google.com") return {err: "auth"};
-    const deadline = Date.now() + 12000;
+    const parsePreload = text => {
+        if (!text || !text.includes("listCustomMcpServers")) return null;
+        try {
+            for (const e of JSON.parse(text).events || []) {
+                if (!e.chunk?.startsWith("[")) continue;
+                const source = e.chunk.trimEnd().replace(/,$/, "");
+                try {
+                    const list = JSON.parse(source.endsWith("]") ? source : source + "]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
+                    if (list) return list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}));
+                } catch {}
+            }
+        } catch {}
+        return null;
+    };
+    const deadline = Date.now() + 8000;
     let authed = false;
     while (Date.now() < deadline) {
         if (!authed) {
@@ -40,19 +54,32 @@ CATALOG_JS = r"""async expected => {
             }
         }
         if (authed) {
-            for(const node of document.querySelectorAll("script[data-bg3-relay-preload]")){
-                if(!node.textContent.includes("listCustomMcpServers"))continue;
-                try {
-                    for(const e of JSON.parse(node.textContent).events || []){
-                        if(!e.chunk?.startsWith("["))continue;
-                        const source=e.chunk.trimEnd().replace(/,$/,"");
-                        try {
-                            const list=JSON.parse(source.endsWith("]")?source:source+"]")[0]?.data?.viewer?.rpcs?.listCustomMcpServers?.servers;
-                            if(list) return {servers: list.map(({url,state,serverId,displayName})=>({url,state,serverId,displayName}))};
-                        }catch{}
-                    }
-                } catch {}
+            for (const node of document.querySelectorAll("script[data-bg3-relay-preload]")) {
+                const servers = parsePreload(node.textContent);
+                if (servers) return {servers};
             }
+            // Fallback: fetch /customize/connectors in-page without navigating the shared tab
+            // (reloading the shared tab detaches every concurrent Task stream).
+            try {
+                const r = await fetch("/customize/connectors", {
+                    method: "GET",
+                    credentials: "include",
+                    headers: {"accept": "text/html,application/xhtml+xml"},
+                    redirect: "error",
+                    cache: "no-store"
+                });
+                if (r.status === 401 || r.status === 403) return {err: "auth"};
+                if (r.ok) {
+                    const html = await r.text();
+                    const re = /<script\b[^>]*data-bg3-relay-preload[^>]*>([\s\S]*?)<\/script>/gi;
+                    let m;
+                    while ((m = re.exec(html)) !== null) {
+                        const servers = parsePreload(m[1]);
+                        if (servers) return {servers};
+                    }
+                }
+            } catch {}
+            return {err: "catalog"};
         }
         await new Promise(r => setTimeout(r, 200));
     }
@@ -389,9 +416,6 @@ def main():
             page = acquire_shared_page(browser, meta["id"], reload_page=False)
             STAGE = "catalog"
             res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
-            if isinstance(res, dict) and res.get("err") == "catalog":
-                page = acquire_shared_page(browser, meta["id"], reload_page=True)
-                res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
             if not isinstance(res, dict) or not isinstance(res.get("servers"), list):
                 if isinstance(res, dict) and res.get("err") == "auth":
                     STAGE = "identity"

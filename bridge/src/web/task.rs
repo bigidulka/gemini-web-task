@@ -529,6 +529,103 @@ fn resume_with_token(client_turn: &Value, token: &str) -> Value {
         "isAgentDirectMessage":false,"includeClientMutatingOps":false})
 }
 
+fn reattach_error_is_1095(next_event: &Value, n: &Value) -> bool {
+    let err = &n["error"];
+    if err["bardErrorCode"].as_f64() == Some(1095.0)
+        || err["bardErrorCode"].as_i64() == Some(1095)
+    {
+        return true;
+    }
+    let raw = format!("{} {}", next_event["errors"], err);
+    raw.contains("1095")
+}
+
+fn reattach_error_is_invalid_token(next_event: &Value, n: &Value) -> bool {
+    let err = &n["error"];
+    if err["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("Invalid resumeToken"))
+    {
+        return true;
+    }
+    next_event["errors"]
+        .to_string()
+        .contains("Invalid resumeToken")
+}
+
+async fn poll_committed_turn(
+    session: &profile::Session,
+    poll_cid: &str,
+    poll_rid: &str,
+    effort: &str,
+    reason: &str,
+    started: Instant,
+    last_event: &mut Instant,
+    cancel: &Arc<AtomicBool>,
+    stop_giveup: &Arc<tokio::sync::Notify>,
+) -> Result<Option<Value>, BridgeError> {
+    tracing::info!(
+        conversation_id = %poll_cid,
+        request_id = %poll_rid,
+        reason,
+        "Polling committed Task turn via hNvQHb"
+    );
+    let mut consecutive_poll_errors = 0u32;
+    let mut polls = 0u32;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BridgeError::Cancelled);
+        }
+        if polls >= 90 || started.elapsed() >= TASK_MAX_TURN_DURATION {
+            return Err(BridgeError::TaskIndeterminate(format!(
+                "Task {reason} and did not finish polling in time; outcome unknown, do not replay the prompt"
+            )));
+        }
+        match session.poll_turn(poll_cid, poll_rid).await {
+            Ok(Some(polled)) if polled.found && polled.is_final => {
+                tracing::info!(
+                    conversation_id = %poll_cid,
+                    request_id = %poll_rid,
+                    reason,
+                    polls,
+                    text_len = polled.text.len(),
+                    "Recovered completed Task turn via hNvQHb"
+                );
+                return Ok(Some(synthesize_polled_final(
+                    poll_cid, poll_rid, &polled, effort,
+                )));
+            }
+            Ok(Some(_)) => {
+                consecutive_poll_errors = 0;
+                *last_event = Instant::now();
+            }
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                consecutive_poll_errors += 1;
+                tracing::warn!(
+                    conversation_id = %poll_cid,
+                    reason,
+                    polls,
+                    consecutive_poll_errors,
+                    error = %err,
+                    "hNvQHb poll failed"
+                );
+                if consecutive_poll_errors >= 6 {
+                    return Err(BridgeError::TaskIndeterminate(format!(
+                        "Task {reason} and hNvQHb poll failed ({err}); outcome unknown, do not replay the prompt"
+                    )));
+                }
+            }
+        }
+        polls += 1;
+        let wait = Duration::from_secs(if polls < 6 { 3 } else { 5 });
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+        }
+    }
+}
+
 fn synthesize_polled_final(
     conversation_id: &str,
     request_id: &str,
@@ -1424,6 +1521,69 @@ pub async fn run_task(
                             || !n["error"].is_null()
                             || !n.is_object();
                         if failed {
+                            let poll_cid = state
+                                .chat
+                                .as_str()
+                                .filter(|s| s.starts_with("c_"))
+                                .or_else(|| cid.as_str().filter(|s| s.starts_with("c_")))
+                                .map(str::to_owned);
+                            let poll_rid = state
+                                .request
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            if reattach_error_is_1095(&next_event, n) {
+                                // Transient per-account burst 1095 on re-subscribe: if we have
+                                // `(cid, rid)`, poll hNvQHb cleanly (no extra GraphQL stream);
+                                // otherwise retry reattach after backoff.
+                                if let (Some(poll_cid), Some(poll_rid)) = (poll_cid, poll_rid) {
+                                    if let Some(recovered) = poll_committed_turn(
+                                        session,
+                                        &poll_cid,
+                                        &poll_rid,
+                                        &turn.effort,
+                                        "reattach hit 1095",
+                                        started,
+                                        &mut state.last_event,
+                                        &cancel,
+                                        &stop_giveup,
+                                    )
+                                    .await?
+                                    {
+                                        e = recovered;
+                                        break;
+                                    }
+                                }
+                                tracing::warn!(
+                                    attempt = reattaches,
+                                    cause,
+                                    "Task re-subscribe hit transient 1095; backing off before retrying"
+                                );
+                                e = Value::Null;
+                                continue;
+                            }
+                            if reattach_error_is_invalid_token(&next_event, n) {
+                                // Google invalidates resumeToken as soon as the turn finishes
+                                // server-side; recover the committed reply via hNvQHb.
+                                if let (Some(poll_cid), Some(poll_rid)) = (poll_cid, poll_rid) {
+                                    if let Some(recovered) = poll_committed_turn(
+                                        session,
+                                        &poll_cid,
+                                        &poll_rid,
+                                        &turn.effort,
+                                        "resumeToken expired",
+                                        started,
+                                        &mut state.last_event,
+                                        &cancel,
+                                        &stop_giveup,
+                                    )
+                                    .await?
+                                    {
+                                        e = recovered;
+                                        break;
+                                    }
+                                }
+                            }
                             let raw = format!(
                                 "{} {}",
                                 next_event["errors"], n["error"]
@@ -1641,78 +1801,28 @@ pub async fn run_task(
                     .or_else(|| state.request.as_str().filter(|s| !s.is_empty()))
                     .map(str::to_owned);
                 if let (Some(poll_cid), Some(poll_rid)) = (poll_cid, poll_rid) {
-                    tracing::info!(
-                        conversation_id = %poll_cid,
-                        request_id = %poll_rid,
-                        "Task reattach returned HANDED_OFF; polling committed turn via hNvQHb"
-                    );
-                    let mut consecutive_poll_errors = 0u32;
-                    let mut polls = 0u32;
-                    loop {
-                        if cancel.load(Ordering::SeqCst) {
-                            return Err(BridgeError::Cancelled);
-                        }
-                        if polls >= 90 || started.elapsed() >= TASK_MAX_TURN_DURATION {
-                            return Err(BridgeError::TaskIndeterminate(
-                                "Task handed off and did not finish polling in time; outcome unknown, do not replay the prompt".into(),
-                            ));
-                        }
-                        match session.poll_turn(&poll_cid, &poll_rid).await {
-                            Ok(Some(polled)) if polled.found && polled.is_final => {
-                                tracing::info!(
-                                    conversation_id = %poll_cid,
-                                    request_id = %poll_rid,
-                                    polls,
-                                    text_len = polled.text.len(),
-                                    "Recovered completed Task turn via hNvQHb after HANDED_OFF"
-                                );
-                                e = synthesize_polled_final(
-                                    &poll_cid,
-                                    &poll_rid,
-                                    &polled,
-                                    &turn.effort,
-                                );
-                                break;
-                            }
-                            Ok(Some(_)) => {
-                                consecutive_poll_errors = 0;
-                                state.last_event = Instant::now();
-                            }
-                            Ok(None) => {
-                                // Direct session without poll_turn support: fall back to reattach.
-                                if error_resume_token(&e, &resume_shared).is_some() {
-                                    e = Value::Null;
-                                }
-                                break;
-                            }
-                            Err(err) => {
-                                consecutive_poll_errors += 1;
-                                tracing::warn!(
-                                    conversation_id = %poll_cid,
-                                    polls,
-                                    consecutive_poll_errors,
-                                    error = %err,
-                                    "hNvQHb poll after HANDED_OFF failed"
-                                );
-                                if consecutive_poll_errors >= 6 {
-                                    return Err(BridgeError::TaskIndeterminate(format!(
-                                        "Task handed off and hNvQHb poll failed ({err}); outcome unknown, do not replay the prompt"
-                                    )));
-                                }
-                            }
-                        }
-                        polls += 1;
-                        let wait = Duration::from_secs(if polls < 6 { 3 } else { 5 });
-                        tokio::select! {
-                            _ = tokio::time::sleep(wait) => {}
-                            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-                        }
+                    if let Some(recovered) = poll_committed_turn(
+                        session,
+                        &poll_cid,
+                        &poll_rid,
+                        &turn.effort,
+                        "handed off",
+                        started,
+                        &mut state.last_event,
+                        &cancel,
+                        &stop_giveup,
+                    )
+                    .await?
+                    {
+                        e = recovered;
+                        // `e` now holds the synthesized COMPLETED snapshot; break out to final handling.
+                        break;
                     }
-                    if e.is_null() {
+                    // Direct session without poll_turn support: fall back to reattach.
+                    if error_resume_token(&e, &resume_shared).is_some() {
+                        e = Value::Null;
                         continue;
                     }
-                    // `e` now holds the synthesized COMPLETED snapshot; break out to final handling.
-                    break;
                 }
                 if error_resume_token(&e, &resume_shared).is_some() {
                     e = Value::Null;
@@ -2577,5 +2687,22 @@ mod tests {
             classify_final_snapshot(g, t, r, "Recovered reply", false, false).unwrap(),
             false
         );
+    }
+
+    #[test]
+    fn reattach_error_classifiers_match_1095_and_invalid_token() {
+        let e1095 = json!({
+            "errors": null,
+            "data": {"generate": {"error": {"code": 8.0, "bardErrorCode": 1095.0, "message": "Resource has been exhausted (e.g. check quota)."}}}
+        });
+        assert!(reattach_error_is_1095(&e1095, &e1095["data"]["generate"]));
+        assert!(!reattach_error_is_invalid_token(&e1095, &e1095["data"]["generate"]));
+
+        let einvalid = json!({
+            "errors": null,
+            "data": {"generate": {"error": {"code": 3.0, "bardErrorCode": null, "message": "Invalid resumeToken."}}}
+        });
+        assert!(reattach_error_is_invalid_token(&einvalid, &einvalid["data"]["generate"]));
+        assert!(!reattach_error_is_1095(&einvalid, &einvalid["data"]["generate"]));
     }
 }
