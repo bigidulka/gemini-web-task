@@ -1351,7 +1351,7 @@ pub async fn run_task(
         None => None,
     };
     let resume_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let state = TaskVisible {
+    let mut state = TaskVisible {
         chat: cid.clone(),
         request: Value::Null,
         sent: String::new(),
