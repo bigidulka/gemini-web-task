@@ -106,6 +106,73 @@ QUOTA_JS = r"""async ({expected, signature, variables}) => {
     }
 }"""
 
+POLL_TURN_JS = r"""async ({expected, conversationId, requestId}) => {
+    if (location.origin !== "https://gemini.google.com") return {err: "auth"};
+    const deadline = Date.now() + 8000;
+    let authed = false;
+    while (Date.now() < deadline) {
+        const label = Array.from(document.querySelectorAll('a[aria-label],button[aria-label]'))
+            .map(e=>e.ariaLabel||'').find(l=>l.includes('@')) || '';
+        const id = label.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
+        if (id) {
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id.toLowerCase()));
+            authed = Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('') === expected;
+            break;
+        }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    if (!authed) return {err: "auth"};
+    const xsrf = window.WIZ_global_data?.SNlM0e;
+    const bl = window.WIZ_global_data?.cfb2h;
+    if (!xsrf || !bl) return {err: "wiz_missing"};
+    const rpc = JSON.stringify([[["hNvQHb", JSON.stringify([conversationId, 10, null, 1, [0], [4], null, 1]), null, "generic"]]]);
+    let res;
+    try {
+        res = await fetch(`/_/BardChatUi/data/batchexecute?rpcids=hNvQHb&bl=${encodeURIComponent(bl)}&rt=c`, {
+            method: "POST",
+            credentials: "include",
+            headers: {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"},
+            body: `f.req=${encodeURIComponent(rpc)}&at=${encodeURIComponent(xsrf)}`,
+            redirect: "error",
+            cache: "no-store"
+        });
+    } catch (e) {
+        return {err: `network:${String(e&&e.message||e)}`};
+    }
+    if (res.status === 401 || res.status === 403) return {err: `auth:${res.status}`};
+    if (!res.ok) return {err: `http:${res.status}`};
+    const txt = await res.text();
+    let parsed = null;
+    for (const line of txt.split('\n')) {
+        if (!line.startsWith('[[')) continue;
+        try {
+            for (const item of JSON.parse(line)) {
+                if (item[0] === 'wrb.fr' && item[1] === 'hNvQHb' && item[2]) {
+                    parsed = JSON.parse(item[2]);
+                }
+            }
+        } catch {}
+    }
+    const turns = (parsed && Array.isArray(parsed[0])) ? parsed[0] : [];
+    const match = turns.find(t =>
+        Array.isArray(t?.[0]) && t[0][0] === conversationId && t[0][1] === requestId
+    );
+    if (!match) return {found: false};
+    const resp = Array.isArray(match[3]) ? match[3] : [];
+    const cand = Array.isArray(resp[0]?.[0]) ? resp[0][0] : [];
+    const text = Array.isArray(cand[1]) ? cand[1].filter(x => typeof x === 'string').join('\n') : "";
+    const flag8 = Array.isArray(cand[8]) ? cand[8][0] : null;
+    const isFinal = resp[9] === true || flag8 === 2;
+    const model = typeof resp[21] === 'string' ? resp[21] : "";
+    return {
+        found: true,
+        final: isFinal,
+        text,
+        model,
+        clientTurnId: typeof match[15] === 'string' ? match[15] : ""
+    };
+}"""
+
 # Request-specific anti-CSRF value is consumed in the same page. Only the Task
 # response stream leaves it via CDP Runtime.addBinding push events — zero
 # Runtime.evaluate calls during streaming, avoiding Chromium's 100/min limit.
@@ -270,10 +337,32 @@ def main():
         or running["started_at"] != route["started"]
     ):
         raise RouteError("Profile must be revalidated")
-    if op not in ("catalog", "quota", "executeSubscription", "executeQuery"):
+    if op not in ("catalog", "quota", "pollTurn", "executeSubscription", "executeQuery"):
         raise ValueError
     with closing(live_browser(meta)) as browser:
         STAGE = "page"
+        if op == "pollTurn":
+            page = acquire_shared_page(browser, meta["id"], reload_page=False)
+            STAGE = "pollTurn"
+            body = request.get("body") or {}
+            res = eval_with_retry(
+                page,
+                POLL_TURN_JS,
+                {
+                    "expected": route["account"],
+                    "conversationId": body.get("conversationId") or "",
+                    "requestId": body.get("requestId") or "",
+                },
+                timeout=20.0,
+            )
+            if not isinstance(res, dict) or res.get("err"):
+                err = res.get("err") if isinstance(res, dict) else "empty"
+                if isinstance(err, str) and err.startswith("auth"):
+                    STAGE = "identity"
+                    raise AuthError("Sign in to the assigned account")
+                raise WorkerError(f"pollTurn failed ({err})")
+            print(json.dumps(res, ensure_ascii=False))
+            return
         if op == "quota":
             page = acquire_shared_page(browser, meta["id"], reload_page=False)
             STAGE = "quota"

@@ -529,6 +529,41 @@ fn resume_with_token(client_turn: &Value, token: &str) -> Value {
         "isAgentDirectMessage":false,"includeClientMutatingOps":false})
 }
 
+fn synthesize_polled_final(
+    conversation_id: &str,
+    request_id: &str,
+    polled: &profile::PolledTurn,
+    effort: &str,
+) -> Value {
+    json!({
+        "data": {
+            "generate": {
+                "phase": "COMPLETED",
+                "conversationId": conversation_id,
+                "requestId": request_id,
+                "conversationContinuationIdentifiers": {
+                    "conversationId": conversation_id,
+                    "fpHistoryVersion": "response_committed"
+                },
+                "error": null,
+                "turn": {
+                    "request": {"userSelectedFeatureMode": REMY},
+                    "oxygenTurn": {"phase": "COMPLETED"},
+                    "response": {
+                        "finalResponse": true,
+                        "responseAborted": false,
+                        "responseFailed": false,
+                        "featureModeInResponse": {"featureModeUsedInResponse": REMY},
+                        "modelAttributionName": polled.model,
+                        "thinkingLevel": format!("THINKING_LEVEL_{}", effort.to_uppercase()),
+                        "modelResponses": [{"textResponse": {"text": polled.text}}]
+                    }
+                }
+            }
+        }
+    })
+}
+
 const TASK_MAX_UNAVAILABLE_REATTACHES: u32 = 12;
 const TASK_MAX_UNAVAILABLE_ELAPSED: Duration = Duration::from_secs(180);
 
@@ -1589,12 +1624,100 @@ pub async fn run_task(
                     }
                 }
             }
-            if g["phase"] == "HANDED_OFF" && error_resume_token(&e, &resume_shared).is_some() {
-                // Google handed the live subscription to another backend shard during a
-                // reattach. Re-subscribe with the same resumeToken instead of failing
-                // with "incomplete, empty or non-Task reply".
-                e = Value::Null;
-                continue;
+            if g["phase"] == "HANDED_OFF" {
+                // Google returns `phase="HANDED_OFF"` with `turn: null` on a re-subscribe
+                // when the turn is already executing on another shard or has ALREADY
+                // completed server-side (re-subscribing with resumeToken keeps returning
+                // HANDED_OFF forever). Poll the committed turn via `hNvQHb` until it
+                // reaches final=true instead of burning the reattach budget.
+                let poll_cid = g["conversationId"]
+                    .as_str()
+                    .filter(|s| s.starts_with("c_"))
+                    .or_else(|| state.chat.as_str().filter(|s| s.starts_with("c_")))
+                    .map(str::to_owned);
+                let poll_rid = g["requestId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| state.request.as_str().filter(|s| !s.is_empty()))
+                    .map(str::to_owned);
+                if let (Some(poll_cid), Some(poll_rid)) = (poll_cid, poll_rid) {
+                    tracing::info!(
+                        conversation_id = %poll_cid,
+                        request_id = %poll_rid,
+                        "Task reattach returned HANDED_OFF; polling committed turn via hNvQHb"
+                    );
+                    let mut consecutive_poll_errors = 0u32;
+                    let mut polls = 0u32;
+                    loop {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(BridgeError::Cancelled);
+                        }
+                        if polls >= 90 || started.elapsed() >= TASK_MAX_TURN_DURATION {
+                            return Err(BridgeError::TaskIndeterminate(
+                                "Task handed off and did not finish polling in time; outcome unknown, do not replay the prompt".into(),
+                            ));
+                        }
+                        match session.poll_turn(&poll_cid, &poll_rid).await {
+                            Ok(Some(polled)) if polled.found && polled.is_final => {
+                                tracing::info!(
+                                    conversation_id = %poll_cid,
+                                    request_id = %poll_rid,
+                                    polls,
+                                    text_len = polled.text.len(),
+                                    "Recovered completed Task turn via hNvQHb after HANDED_OFF"
+                                );
+                                e = synthesize_polled_final(
+                                    &poll_cid,
+                                    &poll_rid,
+                                    &polled,
+                                    &turn.effort,
+                                );
+                                break;
+                            }
+                            Ok(Some(_)) => {
+                                consecutive_poll_errors = 0;
+                                state.last_event = Instant::now();
+                            }
+                            Ok(None) => {
+                                // Direct session without poll_turn support: fall back to reattach.
+                                if error_resume_token(&e, &resume_shared).is_some() {
+                                    e = Value::Null;
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                consecutive_poll_errors += 1;
+                                tracing::warn!(
+                                    conversation_id = %poll_cid,
+                                    polls,
+                                    consecutive_poll_errors,
+                                    error = %err,
+                                    "hNvQHb poll after HANDED_OFF failed"
+                                );
+                                if consecutive_poll_errors >= 6 {
+                                    return Err(BridgeError::TaskIndeterminate(format!(
+                                        "Task handed off and hNvQHb poll failed ({err}); outcome unknown, do not replay the prompt"
+                                    )));
+                                }
+                            }
+                        }
+                        polls += 1;
+                        let wait = Duration::from_secs(if polls < 6 { 3 } else { 5 });
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                        }
+                    }
+                    if e.is_null() {
+                        continue;
+                    }
+                    // `e` now holds the synthesized COMPLETED snapshot; break out to final handling.
+                    break;
+                }
+                if error_resume_token(&e, &resume_shared).is_some() {
+                    e = Value::Null;
+                    continue;
+                }
             }
             if g["phase"] != "RESUMABLE" {
                 break;
@@ -2434,5 +2557,25 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BridgeError::ModelFailed(_)), "got: {err:?}");
         assert_eq!(crate::openai::cooldown_for(&err, 0), 0);
+    }
+
+    #[test]
+    fn synthesize_polled_final_builds_valid_completed_snapshot() {
+        let polled = profile::PolledTurn {
+            found: true,
+            is_final: true,
+            text: "Recovered reply".into(),
+            model: "Neon High".into(),
+            client_turn_id: "client:chat:1".into(),
+        };
+        let e = synthesize_polled_final("c_abc", "r_123", &polled, "extended");
+        let g = &e["data"]["generate"];
+        let t = &g["turn"];
+        let r = &t["response"];
+        assert_eq!(answer_text(r), "Recovered reply");
+        assert_eq!(
+            classify_final_snapshot(g, t, r, "Recovered reply", false, false).unwrap(),
+            false
+        );
     }
 }

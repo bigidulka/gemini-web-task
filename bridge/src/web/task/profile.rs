@@ -96,6 +96,49 @@ impl Profile {
         let now = crate::account::now_unix();
         parse_profile_quota_payload(&resp, now)
     }
+    /// Read the committed state of a specific `(conversation_id, request_id)` turn
+    /// via `hNvQHb` when a reattach subscription returns `HANDED_OFF` (meaning the
+    /// turn is running on another shard or already completed server-side).
+    pub async fn poll_turn(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<PolledTurn, BridgeError> {
+        let body = json!({
+            "conversationId": conversation_id,
+            "requestId": request_id,
+        });
+        let child = self.start("pollTurn", body, Value::Null).await?;
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| BridgeError::Upstream("Profile pollTurn timed out".into()))?
+        .map_err(|_| BridgeError::Unavailable("Profile pollTurn worker failed".into()))?;
+        if !output.status.success() {
+            let code = output.status.code().unwrap_or(-1);
+            return Err(BridgeError::Upstream(format!(
+                "Profile pollTurn worker exit {code}"
+            )));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| BridgeError::Upstream("Profile pollTurn invalid JSON".into()))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PolledTurn {
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default, rename = "final")]
+    pub is_final: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, rename = "clientTurnId")]
+    pub client_turn_id: String,
 }
 
 pub(crate) fn parse_profile_quota_payload(
@@ -140,6 +183,16 @@ impl Session {
             Ok(())
         } else {
             Err(BridgeError::Upstream("Profile Task stop failed".into()))
+        }
+    }
+    pub async fn poll_turn(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<Option<PolledTurn>, BridgeError> {
+        match self {
+            Self::Isolated(p) => p.poll_turn(conversation_id, request_id).await.map(Some),
+            Self::Direct(_) => Ok(None),
         }
     }
     pub async fn task_fold<T: Send + 'static>(
