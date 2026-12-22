@@ -204,6 +204,8 @@ struct Slot {
     quota_inflight: tokio::sync::Mutex<()>,
     /// Next allowed Task dispatch instant on this account (smooths bursts).
     next_task_dispatch: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Per-account FIFO Task dispatch gate (paces bursts and auto-queues on 1095).
+    task_dispatch_gate: Arc<crate::web::task::DispatchGate>,
 }
 
 impl Slot {
@@ -223,6 +225,9 @@ impl Slot {
             quota: Mutex::new(None),
             quota_inflight: tokio::sync::Mutex::new(()),
             next_task_dispatch: tokio::sync::Mutex::new(None),
+            task_dispatch_gate: Arc::new(crate::web::task::DispatchGate::new(
+                std::time::Duration::from_millis(task_dispatch_pacing_ms()),
+            )),
         }
     }
 
@@ -1074,6 +1079,10 @@ impl Lease {
 
     fn email(&self) -> &str {
         &self.pool.slots[self.idx].email
+    }
+
+    fn task_dispatch_gate(&self) -> Arc<crate::web::task::DispatchGate> {
+        Arc::clone(&self.pool.slots[self.idx].task_dispatch_gate)
     }
 
     fn release(&self, err: Option<&BridgeError>) {
@@ -2267,14 +2276,16 @@ async fn task_chat_completions(
     };
     let window = pi::window_tokens(&body);
     let cancel = Arc::new(AtomicBool::new(false));
+    let dispatch_gate = lease.task_dispatch_gate();
     if !body.stream {
         let observed = Arc::new(Mutex::new(None::<crate::web::task::Cursor>));
-        let result = crate::web::task::run_task(
+        let result = crate::web::task::run_task_gated(
             &web,
             &turn,
             None,
             cancel,
             Some(observed.clone()),
+            Some(dispatch_gate),
         )
         .await;
         return match result {
@@ -2348,12 +2359,13 @@ async fn task_chat_completions(
     let driven_observed = driver_observed.clone();
     tokio::spawn(async move {
         let _active = active;
-        let result = crate::web::task::run_task(
+        let result = crate::web::task::run_task_gated(
             &web,
             &turn,
             Some(itx.clone()),
             driver_cancel,
             Some(driven_observed),
+            Some(dispatch_gate),
         )
         .await;
         let release_err = match result {

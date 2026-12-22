@@ -1295,12 +1295,125 @@ pub struct TaskReply {
     pub usage: Usage,
 }
 
+/// Per-account FIFO dispatch queue for Task initial dispatches.
+///
+/// Normally passes tasks through immediately with `base_spacing` (e.g. 350ms),
+/// allowing 8-12 concurrent Task turns in flight at once. When Google's rolling
+/// rate limiter (`bardErrorCode: 1095`) fires, the queue automatically switches
+/// to serialized paced mode (`10s -> 20s -> 40s -> 60s -> 90s -> 120s`), so
+/// waiting tasks drain one-by-one without hammering 1095 or failing user threads.
+/// As soon as a dispatch succeeds, spacing smoothly decays back to `base_spacing`.
+pub struct DispatchGate {
+    base_spacing: Duration,
+    inner: tokio::sync::Mutex<DispatchGateState>,
+}
+
+struct DispatchGateState {
+    next_at: Option<tokio::time::Instant>,
+    streak_1095: u32,
+}
+
+impl DispatchGate {
+    pub fn new(base_spacing: Duration) -> Self {
+        Self {
+            base_spacing,
+            inner: tokio::sync::Mutex::new(DispatchGateState {
+                next_at: None,
+                streak_1095: 0,
+            }),
+        }
+    }
+
+    /// Wait in FIFO order until it is this task's turn to attempt an initial
+    /// Task dispatch. Holds the queue mutex during the wait so concurrent tasks
+    /// serialize strictly one-by-one when `streak_1095 > 0`, and passes through
+    /// with only `base_spacing` when healthy.
+    pub async fn wait_turn(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        stop_giveup: &Arc<tokio::sync::Notify>,
+    ) -> Result<tokio::sync::MutexGuard<'_, DispatchGateState>, BridgeError> {
+        let guard = tokio::select! {
+            g = self.inner.lock() => g,
+            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BridgeError::Cancelled);
+        }
+        if let Some(target) = guard.next_at {
+            let now = tokio::time::Instant::now();
+            if target > now {
+                let wait = target - now;
+                if guard.streak_1095 > 0 {
+                    tracing::info!(
+                        wait_secs = wait.as_secs(),
+                        streak_1095 = guard.streak_1095,
+                        "Task queued behind active 1095 rate-limit gate"
+                    );
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(target) => {}
+                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                }
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BridgeError::Cancelled);
+        }
+        Ok(guard)
+    }
+
+    pub fn backoff_for_streak(streak: u32) -> Duration {
+        let secs = [15u64, 30, 60, 90, 120]
+            .get(streak.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or(120);
+        Duration::from_secs(secs)
+    }
+
+    pub fn on_1095(&self, guard: &mut DispatchGateState) -> Duration {
+        guard.streak_1095 = guard.streak_1095.saturating_add(1).min(8);
+        let wait = Self::backoff_for_streak(guard.streak_1095);
+        guard.next_at = Some(tokio::time::Instant::now() + wait);
+        wait
+    }
+
+    pub fn on_accepted(&self, guard: &mut DispatchGateState) {
+        if guard.streak_1095 > 0 {
+            // Accepted while recovering from 1095: keep a short recovery spacing
+            // and step the streak down gradually rather than unleashing a burst.
+            guard.streak_1095 = guard.streak_1095.saturating_sub(1);
+            let pace = if guard.streak_1095 == 0 {
+                self.base_spacing
+            } else {
+                Duration::from_secs(15)
+            };
+            guard.next_at = Some(tokio::time::Instant::now() + pace);
+        } else if !self.base_spacing.is_zero() {
+            guard.next_at = Some(tokio::time::Instant::now() + self.base_spacing);
+        } else {
+            guard.next_at = None;
+        }
+    }
+}
+
 pub async fn run_task(
     web: &profile::Session,
     turn: &TaskTurn,
     tx: Option<UnboundedSender<StreamItem>>,
     cancel: Arc<AtomicBool>,
     observed: Option<Arc<Mutex<Option<Cursor>>>>,
+) -> Result<TaskReply, BridgeError> {
+    run_task_gated(web, turn, tx, cancel, observed, None).await
+}
+
+pub async fn run_task_gated(
+    web: &profile::Session,
+    turn: &TaskTurn,
+    tx: Option<UnboundedSender<StreamItem>>,
+    cancel: Arc<AtomicBool>,
+    observed: Option<Arc<Mutex<Option<Cursor>>>>,
+    dispatch_gate: Option<Arc<DispatchGate>>,
 ) -> Result<TaskReply, BridgeError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(BridgeError::Cancelled);
@@ -1416,32 +1529,71 @@ pub async fn run_task(
     };
     let result: Result<TaskReply, BridgeError> = async {
         let mut initial_1095_retries = 0u32;
+        let max_1095_wait = Duration::from_secs(
+            std::env::var("GEMINI_TASK_1095_QUEUE_MAX_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|n| *n >= 60 && *n <= 3600)
+                .unwrap_or(900),
+        );
+        let dispatch_started = Instant::now();
         let (count, mut e, mut state) = loop {
+            // Acquire the per-account FIFO dispatch gate if provided. When the
+            // account is healthy (`streak_1095 == 0`), we only hold the gate
+            // briefly to stamp `base_spacing`, so up to 12 tasks stream in
+            // parallel. When Google returns 1095, the gate holds the queue in
+            // FIFO order until the window reopens so tasks run one-after-another
+            // without hammering Google or failing user threads.
+            let mut gate_guard = match &dispatch_gate {
+                Some(gate) => Some(gate.wait_turn(&cancel, &stop_giveup).await?),
+                None => None,
+            };
+            let hold_gate_during_dispatch = gate_guard
+                .as_ref()
+                .is_some_and(|g| g.streak_1095 > 0);
+            if !hold_gate_during_dispatch {
+                if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                    gate.on_accepted(&mut g);
+                }
+            }
             let (count, event, next_state) = tokio::select! {
                 res = session.task_fold(vars.clone(), state, observe_task) => res?,
                 _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
             };
-            // Google's per-account burst limiter (`bardErrorCode: 1095`) rejects
-            // the turn before creating any server-side work (no requestId / no
-            // resumeToken). Backing off and retrying safely absorbs burst spikes
-            // without parking the whole Ultra account for 60s.
             let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
                 && next_state.request.is_null()
                 && error_resume_token(&event, &resume_shared).is_none();
-            if is_clean_1095 && initial_1095_retries < 5 {
-                let wait_secs = [3u64, 6, 12, 20, 30][initial_1095_retries as usize];
-                initial_1095_retries += 1;
-                tracing::warn!(
-                    attempt = initial_1095_retries,
-                    wait_secs,
-                    "Task initial dispatch hit transient burst 1095; backing off before retry"
-                );
-                state = next_state;
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
-                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+            if is_clean_1095 {
+                let wait = if let Some(gate) = &dispatch_gate {
+                    let mut g = match gate_guard.take() {
+                        Some(g) => g,
+                        None => gate.inner.lock().await,
+                    };
+                    gate.on_1095(&mut g)
+                } else {
+                    DispatchGate::backoff_for_streak(initial_1095_retries + 1)
+                };
+                if dispatch_started.elapsed() + wait <= max_1095_wait {
+                    initial_1095_retries += 1;
+                    tracing::warn!(
+                        attempt = initial_1095_retries,
+                        wait_secs = wait.as_secs(),
+                        elapsed_secs = dispatch_started.elapsed().as_secs(),
+                        "Task initial dispatch hit 1095; waiting in FIFO queue for next slot"
+                    );
+                    state = next_state;
+                    // When dispatch_gate is present, the next loop iteration
+                    // sleeps inside `gate.wait_turn()` in strict FIFO order.
+                    if dispatch_gate.is_none() {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                        }
+                    }
+                    continue;
                 }
-                continue;
+            } else if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                gate.on_accepted(&mut g);
             }
             break (count, event, next_state);
         };
@@ -2730,5 +2882,20 @@ mod tests {
         });
         assert!(reattach_error_is_invalid_token(&einvalid, &einvalid["data"]["generate"]));
         assert!(!reattach_error_is_1095(&einvalid, &einvalid["data"]["generate"]));
+    }
+
+    #[tokio::test]
+    async fn dispatch_gate_escalates_on_1095_and_decays_on_accept() {
+        let gate = DispatchGate::new(Duration::from_millis(50));
+        let mut g = gate.inner.lock().await;
+        assert_eq!(gate.on_1095(&mut g), Duration::from_secs(15));
+        assert_eq!(g.streak_1095, 1);
+        assert_eq!(gate.on_1095(&mut g), Duration::from_secs(30));
+        assert_eq!(g.streak_1095, 2);
+        assert_eq!(gate.on_1095(&mut g), Duration::from_secs(60));
+        assert_eq!(gate.on_1095(&mut g), Duration::from_secs(90));
+        assert_eq!(gate.on_1095(&mut g), Duration::from_secs(120));
+        gate.on_accepted(&mut g);
+        assert_eq!(g.streak_1095, 4);
     }
 }
