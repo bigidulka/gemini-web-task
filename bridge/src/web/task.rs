@@ -631,7 +631,7 @@ fn auto_approve_pi_cards() -> bool {
     )
 }
 
-/// Extract the best allow button's `userQuery` from a Google permission card.
+/// Extract the best allow button's `userQuery` from a Google confirmation card.
 /// Prefers `"Always allow"` when `prefer_always` is true (so Google stops asking
 /// for the rest of the account), otherwise accepts `"Allow"` / `"Allow once"`.
 fn allow_query<'a>(card: &'a Value, prefer_always: bool) -> Option<&'a str> {
@@ -639,8 +639,11 @@ fn allow_query<'a>(card: &'a Value, prefer_always: bool) -> Option<&'a str> {
     for group in [
         "groupedPrimaryActions",
         "primaryActions",
-        "secondaryActions",
+        "primaryButtons",
         "primaryNeverGroupedActions",
+        "secondaryGroupEligibleActions",
+        "secondaryActions",
+        "secondaryButtons",
     ] {
         if let Some(arr) = card[group].as_array() {
             for btn in arr {
@@ -671,25 +674,37 @@ fn allow_query<'a>(card: &'a Value, prefer_always: bool) -> Option<&'a str> {
     None
 }
 
-fn has_decline_button(card: &Value) -> bool {
-    card["secondaryNeverGroupedActions"]
-        .as_array()
-        .is_some_and(|arr| {
-            arr.iter().any(|b| {
-                b["action"]["userQuery"] == "Don't allow"
-                    && b["disabled"] != true
-                    && b["hidden"] != true
-            })
-        })
+fn decline_query<'a>(card: &'a Value) -> Option<&'a str> {
+    for group in [
+        "secondaryNeverGroupedActions",
+        "secondaryGroupEligibleActions",
+        "secondaryActions",
+        "secondaryButtons",
+    ] {
+        if let Some(arr) = card[group].as_array() {
+            for b in arr {
+                if b["disabled"] == true || b["hidden"] == true {
+                    continue;
+                }
+                if let Some(q) = b["action"]["userQuery"].as_str() {
+                    if matches!(q, "Don't allow" | "Decline" | "Cancel" | "No") {
+                        return Some(q);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
-/// Matches a server-structured `Gemini Task Dev` permission card for `pi_call`
-/// belonging to `turn`, returning `(request_id, tool_name, arguments, allow_query)`.
-fn pi_card_with_choice<'a>(
-    g: &'a Value,
-    turn: &str,
-    prefer_always: bool,
-) -> Option<(&'a str, &'a str, Value, &'a str)> {
+fn is_confirmation_card_style(card: &Value) -> bool {
+    matches!(
+        card["cardStyle"].as_str(),
+        Some("CARD_STYLE_PERMISSION" | "CARD_STYLE_DRAFT_APPROVAL")
+    )
+}
+
+fn extract_confirmation_card<'a>(g: &'a Value) -> Option<(&'a str, &'a Value)> {
     let r = &g["turn"]["response"];
     let url = answer_text(r).trim();
     if !action_card(url, false)
@@ -701,21 +716,29 @@ fn pi_card_with_choice<'a>(
     {
         return None;
     }
-    let [node] = r["selectedParsedResponse"]["constrainedChildren"]
-        .as_array()?
-        .as_slice()
-    else {
-        return None;
-    };
-    let action = &node["variant"]["actionCard"];
-    let card = &action["remyConfirmationCard"];
-    if action["contentMetadata"]["tag"] != url
-        || card["cardStyle"] != "CARD_STYLE_PERMISSION"
-        || card["headerText"] != "Gemini Task Dev"
-    {
+    let children = r["selectedParsedResponse"]["constrainedChildren"].as_array()?;
+    for node in children {
+        let action = &node["variant"]["actionCard"];
+        let card = &action["remyConfirmationCard"];
+        if action["contentMetadata"]["tag"] == url && card.is_object() {
+            return Some((url, card));
+        }
+    }
+    None
+}
+
+/// Matches a server-structured `Gemini Task Dev` confirmation card for `pi_call`
+/// belonging to `turn`, returning `(request_id, tool_name, arguments, allow_query)`.
+fn pi_card_with_choice<'a>(
+    g: &'a Value,
+    turn: &str,
+    prefer_always: bool,
+) -> Option<(&'a str, &'a str, Value, &'a str)> {
+    let (_url, card) = extract_confirmation_card(g)?;
+    if !is_confirmation_card_style(card) || card["headerText"] != "Gemini Task Dev" {
         return None;
     }
-    if !has_decline_button(card) {
+    if decline_query(card).is_none() {
         return None;
     }
     let allow = allow_query(card, prefer_always)?;
@@ -740,88 +763,40 @@ fn pi_card<'a>(g: &'a Value, turn: &str) -> Option<(&'a str, &'a str, Value)> {
     (allow == "Allow").then_some((id, name, args))
 }
 
-/// Detects a Google permission card for a direct Dev MCP tool (`bash`, `write`,
+/// Detects a Google confirmation card for a direct Dev MCP tool (`bash`, `write`,
 /// `edit`, `job_start`, `agent_start`, etc.) that the model tried to call during a
 /// Pi-relayed turn (`turn_id` starts with `ap`/`cp`). Direct tools are forbidden on
-/// Pi turns (the Dev gateway would reject them anyway), so declining the card
-/// immediately lets Gemini Task recover via `pi_tools` / `pi_call` instead of
-/// failing the whole turn with "Gemini Task needs confirmation".
-fn forbidden_direct_card(g: &Value, turn: &str) -> Option<String> {
+/// Pi turns (even if the model omitted `turn_id` in its arguments!), so declining
+/// the card immediately lets Gemini Task recover via `pi_tools` / `pi_call` instead
+/// of failing the whole turn with "Gemini Task needs confirmation".
+fn forbidden_direct_card(g: &Value, turn: &str) -> Option<(String, String)> {
     if !(turn.starts_with("ap") || turn.starts_with("cp")) {
         return None;
     }
-    let r = &g["turn"]["response"];
-    let url = answer_text(r).trim();
-    if !action_card(url, false)
-        || r["finalResponse"] != true
-        || r["responseFailed"] == true
-        || r["responseAborted"] == true
-        || g["turn"]["request"]["userSelectedFeatureMode"] != REMY
-        || r["featureModeInResponse"]["featureModeUsedInResponse"] != REMY
-    {
+    let (url, card) = extract_confirmation_card(g)?;
+    if !is_confirmation_card_style(card) || card["headerText"] != "Gemini Task Dev" {
         return None;
     }
-    let [node] = r["selectedParsedResponse"]["constrainedChildren"]
-        .as_array()?
-        .as_slice()
-    else {
-        return None;
-    };
-    let action = &node["variant"]["actionCard"];
-    let card = &action["remyConfirmationCard"];
-    if action["contentMetadata"]["tag"] != url
-        || card["cardStyle"] != "CARD_STYLE_PERMISSION"
-        || card["headerText"] != "Gemini Task Dev"
-    {
-        return None;
-    }
-    if !has_decline_button(card) {
-        return None;
-    }
-    let [detail] = card["collapsedDetails"].as_array()?.as_slice() else {
-        return None;
-    };
-    let body = detail["bodyText"].as_str()?;
+    let decline = decline_query(card)?;
     // Never auto-decline a real `pi_call` card.
-    if body.trim_start().starts_with("* Tool: Pi call\n") {
+    let is_pi_call = card["collapsedDetails"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|d| d["bodyText"].as_str())
+        .is_some_and(|b| b.trim_start().starts_with("* Tool: Pi call\n"));
+    if is_pi_call {
         return None;
     }
-    if !body.contains(&format!("* Turn id: {turn}")) {
-        return None;
-    }
-    Some(url.to_owned())
+    Some((url.to_owned(), decline.to_owned()))
 }
 
-/// Detects a Google permission card for an unrelated connector / non-Pi direct
-/// action that carries a `"Don't allow"` button, so autonomous turns can decline
-/// and keep going instead of dying with "Gemini Task needs confirmation".
-fn unknown_permission_card(g: &Value) -> Option<String> {
-    let r = &g["turn"]["response"];
-    let url = answer_text(r).trim();
-    if !action_card(url, false)
-        || r["finalResponse"] != true
-        || r["responseFailed"] == true
-        || r["responseAborted"] == true
-        || g["turn"]["request"]["userSelectedFeatureMode"] != REMY
-        || r["featureModeInResponse"]["featureModeUsedInResponse"] != REMY
-    {
-        return None;
-    }
-    let [node] = r["selectedParsedResponse"]["constrainedChildren"]
-        .as_array()?
-        .as_slice()
-    else {
-        return None;
-    };
-    let action = &node["variant"]["actionCard"];
-    let card = &action["remyConfirmationCard"];
-    if action["contentMetadata"]["tag"] != url || card["cardStyle"] != "CARD_STYLE_PERMISSION" {
-        return None;
-    }
-    if !has_decline_button(card) {
-        return None;
-    }
-    Some(url.to_owned())
+/// Detects any other Google confirmation card (any `remyConfirmationCard` style
+/// or connector) carrying a decline button so autonomous turns can decline and
+/// keep going instead of dying with "Gemini Task needs confirmation".
+fn unknown_permission_card(g: &Value) -> Option<(String, String)> {
+    let (url, card) = extract_confirmation_card(g)?;
+    let decline = decline_query(card)?;
+    Some((url.to_owned(), decline.to_owned()))
 }
 
 fn thought_text(response: &Value) -> String {
@@ -1515,7 +1490,7 @@ pub async fn run_task(
                     state = updated;
                     continue;
                 }
-                if let Some(card_tag) = forbidden_direct_card(g, &turn_id) {
+                if let Some((card_tag, decline)) = forbidden_direct_card(g, &turn_id) {
                     let cont = &g["conversationContinuationIdentifiers"];
                     if decided.len() >= 16
                         || !decided.insert(format!("direct:{card_tag}"))
@@ -1532,7 +1507,7 @@ pub async fn run_task(
                         "Task requested forbidden direct Dev tool on Pi turn; auto-declining and steering to pi_call"
                     );
                     let steer = format!(
-                        "Don't allow\n\n[Direct @Gemini Task Dev tools like bash/write/edit/job_start are forbidden on this Pi turn. Use only pi_tools(turn_id=\"{turn_id}\") and pi_call(turn_id=\"{turn_id}\", name=..., request_id=..., arguments={{...}}) to run local tools.]"
+                        "{decline}\n\n[Direct @Gemini Task Dev tools like bash/write/edit/job_start are forbidden on this Pi turn. Use only pi_tools(turn_id=\"{turn_id}\") and pi_call(turn_id=\"{turn_id}\", name=..., request_id=..., arguments={{...}}) to run local tools.]"
                     );
                     let mut next = request(&steer, Some(app.clone()), &turn.mode)?;
                     client_turn = next["input"]["clientTurnId"].clone();
@@ -1562,7 +1537,7 @@ pub async fn run_task(
                     continue;
                 }
                 if auto {
-                    if let Some(card_tag) = unknown_permission_card(g) {
+                    if let Some((card_tag, decline)) = unknown_permission_card(g) {
                         let cont = &g["conversationContinuationIdentifiers"];
                         if decided.len() >= 16
                             || !decided.insert(format!("other:{card_tag}"))
@@ -1576,14 +1551,14 @@ pub async fn run_task(
                         }
                         tracing::warn!(
                             conversation_id = %g["conversationId"],
-                            "Task emitted non-pi_call permission card; auto-declining to keep autonomous turn alive"
+                            "Task emitted non-pi_call confirmation card; auto-declining to keep autonomous turn alive"
                         );
                         let steer = if turn_id.starts_with("ap") || turn_id.starts_with("cp") {
                             format!(
-                                "Don't allow\n\n[Permission cards for non-pi_call actions cannot be confirmed interactively. Use only @Gemini Task Dev pi_tools(turn_id=\"{turn_id}\") and pi_call(turn_id=\"{turn_id}\", ...).]"
+                                "{decline}\n\n[Confirmation cards for non-pi_call actions cannot be confirmed interactively. Use only @Gemini Task Dev pi_tools(turn_id=\"{turn_id}\") and pi_call(turn_id=\"{turn_id}\", ...).]"
                             )
                         } else {
-                            "Don't allow".to_owned()
+                            decline
                         };
                         let mut next = request(&steer, Some(app.clone()), &turn.mode)?;
                         client_turn = next["input"]["clientTurnId"].clone();
@@ -2134,10 +2109,11 @@ mod tests {
         let url = "http://googleusercontent.com/action_card_content/direct-bash";
         let card = json!({
             "headerText": "Gemini Task Dev",
-            "cardStyle": "CARD_STYLE_PERMISSION",
+            "cardStyle": "CARD_STYLE_DRAFT_APPROVAL",
             "groupedPrimaryActions": [{"labelText": "Always allow", "action": {"userQuery": "Always allow"}}],
+            "secondaryGroupEligibleActions": [{"labelText": "Allow once", "action": {"userQuery": "Allow once"}}],
             "secondaryNeverGroupedActions": [{"labelText": "Don't allow", "action": {"userQuery": "Don't allow"}}],
-            "collapsedDetails": [{"bodyText": "* Cwd: /tmp\n* Turn id: cpdaa8cb2baa6435eda42caed361ff08\n* Command: ls\n"}]
+            "collapsedDetails": [{"bodyText": "* Path: /tmp/x\n* Content: hello\n"}]
         });
         let g = json!({"turn":{"request":{"userSelectedFeatureMode":REMY},"response":{
             "featureModeInResponse":{"featureModeUsedInResponse":REMY},"finalResponse":true,
@@ -2145,19 +2121,32 @@ mod tests {
             "selectedParsedResponse":{"constrainedChildren":[{"variant":{"actionCard":{
                 "contentMetadata":{"tag":url},"remyConfirmationCard":card}}}]}
         }}});
+        // Even when the model omitted `turn_id` and Google used CARD_STYLE_DRAFT_APPROVAL,
+        // a direct Dev tool card on a Pi turn (`ap`/`cp`) must be caught and auto-declined.
         assert_eq!(
-            forbidden_direct_card(&g, "cpdaa8cb2baa6435eda42caed361ff08").as_deref(),
-            Some(url)
+            forbidden_direct_card(&g, "cpdaa8cb2baa6435eda42caed361ff08"),
+            Some((url.to_owned(), "Don't allow".to_owned()))
         );
-        // Non-Pi turn (no `ap`/`cp` prefix) must never be auto-declined.
+        // Non-Pi turn (no `ap`/`cp` prefix) must never be treated as forbidden_direct_card.
         assert!(forbidden_direct_card(&g, "a1daa8cb2baa6435eda42caed361ff08").is_none());
-        // Mismatched turn id must never be auto-declined.
-        assert!(forbidden_direct_card(&g, "cp000000000000000000000000000000").is_none());
+        // unknown_permission_card catches it regardless of cardStyle.
+        assert_eq!(
+            unknown_permission_card(&g),
+            Some((url.to_owned(), "Don't allow".to_owned()))
+        );
         // Real `pi_call` card must never be auto-declined.
         let mut pi_g = g.clone();
         pi_g["turn"]["response"]["selectedParsedResponse"]["constrainedChildren"][0]["variant"]["actionCard"]["remyConfirmationCard"]["collapsedDetails"][0]["bodyText"] =
             json!("* Tool: Pi call\n* Arguments: {}\n* Name: bash\n* Request id: r1\n* Turn id: cpdaa8cb2baa6435eda42caed361ff08\n");
         assert!(forbidden_direct_card(&pi_g, "cpdaa8cb2baa6435eda42caed361ff08").is_none());
+        assert_eq!(
+            pi_card_with_choice(&pi_g, "cpdaa8cb2baa6435eda42caed361ff08", true),
+            Some(("r1", "bash", json!({}), "Always allow"))
+        );
+        assert_eq!(
+            pi_card_with_choice(&pi_g, "cpdaa8cb2baa6435eda42caed361ff08", false),
+            Some(("r1", "bash", json!({}), "Allow once"))
+        );
     }
 
     #[test]
