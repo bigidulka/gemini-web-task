@@ -2,13 +2,13 @@
 Description=Gemini Task MCP Dev gateway + Cloudflare Tunnel (host network)
 After=network-online.target
 StartLimitIntervalSec=300
-StartLimitBurst=3
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory=@@REPO@@/mcp
 ExecStart=/usr/bin/python3 -B cloudflare/us_probe.py
-Restart=on-failure
+Restart=always
 RestartSec=10
 UMask=0077
 TimeoutStopSec=10

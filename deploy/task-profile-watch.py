@@ -24,33 +24,62 @@ CONFIG = HOME / ".config/gemini-unified-bridge/task-profiles.json"
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 STATE_DIR = HOME / ".local/state/gemini-unified-bridge"
 HEALTH_URL = "http://127.0.0.1:8082/health"
+PROBE_HEALTH_URL = "http://127.0.0.1:8767/.well-known/oauth-protected-resource"
 BRIDGE_UNIT = "gemini-unified-bridge.service"
+PROBE_UNIT = "gemini-task-probe.service"
 CATALOG_FAIL = STATE_DIR / "task-profile-watch.catalog-fail"
 LAST_RELAUNCH = STATE_DIR / "task-profile-watch.last-relaunch"
+HEALTH_FAIL = STATE_DIR / "task-profile-watch.health-fail"
+PROBE_FAIL = STATE_DIR / "task-profile-watch.probe-fail"
+LAST_BRIDGE_RESTART = STATE_DIR / "task-profile-watch.last-restart"
+LAST_PROBE_RESTART = STATE_DIR / "task-profile-watch.last-probe-restart"
+UNHEALTHY_SINCE = STATE_DIR / "task-profile-watch.unhealthy-since"
+ALERT_STATE = STATE_DIR / "task-profile-watch.alert.json"
+LAST_ALERT = STATE_DIR / "task-profile-watch.last-alert"
+ALERT_THREAD_ID = os.environ.get("GEMINI_TASK_ALERT_THREAD", "").strip()
+RESTART_COOLDOWN_SECS = 120
+ALERT_DEBOUNCE_SECS = 180
+ALERT_DEDUP_SECS = 1800
 
 
-def catalog_failures() -> int:
+def _read_int(path: Path) -> int:
     try:
-        return int(CATALOG_FAIL.read_text().strip())
+        return int(path.read_text().strip())
     except (OSError, ValueError):
         return 0
 
 
-def record_catalog_failure() -> int:
-    count = catalog_failures() + 1
-    CATALOG_FAIL.write_text(str(count))
+def _inc_counter(path: Path) -> int:
+    count = _read_int(path) + 1
+    path.write_text(str(count))
     return count
 
 
-def clear_catalog_failure() -> None:
+def _clear_file(path: Path) -> None:
     try:
-        CATALOG_FAIL.unlink()
+        path.unlink()
     except FileNotFoundError:
         pass
 
 
+def catalog_failures() -> int:
+    return _read_int(CATALOG_FAIL)
+
+
+def record_catalog_failure() -> int:
+    return _inc_counter(CATALOG_FAIL)
+
+
+def clear_catalog_failure() -> None:
+    _clear_file(CATALOG_FAIL)
+
+
 def relaunch_allowed() -> bool:
     return not LAST_RELAUNCH.exists() or time.time() - LAST_RELAUNCH.stat().st_mtime >= 300
+
+
+def cooldown_ready(stamp: Path, seconds: int = RESTART_COOLDOWN_SECS) -> bool:
+    return not stamp.exists() or time.time() - stamp.stat().st_mtime >= seconds
 
 
 def log(msg: str) -> None:
@@ -60,10 +89,100 @@ def log(msg: str) -> None:
 def health() -> dict | None:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(HEALTH_URL, timeout=3) as response:
+        with opener.open(HEALTH_URL, timeout=5) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
             return json.load(response)
     except Exception:
         return None
+
+
+def probe_healthy() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", PROBE_UNIT],
+            check=False,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return False
+    except Exception:
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(PROBE_HEALTH_URL, timeout=5) as response:
+            return getattr(response, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def clear_unhealthy_alert() -> None:
+    _clear_file(UNHEALTHY_SINCE)
+
+
+def record_unhealthy_and_maybe_alert(reason: str) -> None:
+    """Persist alert state and escalate (<= once per 30 min) after 3 min unhealthy."""
+    now = int(time.time())
+    since = _read_int(UNHEALTHY_SINCE)
+    if since <= 0:
+        UNHEALTHY_SINCE.write_text(str(now))
+        return
+    if now - since < ALERT_DEBOUNCE_SECS:
+        return
+    ALERT_STATE.write_text(
+        json.dumps({"since": since, "updated_at": now, "reason": reason}, ensure_ascii=False)
+    )
+    if LAST_ALERT.exists() and now - LAST_ALERT.stat().st_mtime < ALERT_DEDUP_SECS:
+        return
+    LAST_ALERT.write_text(str(now))
+    msg = (
+        f"[watchdog alert] Gemini Bridge Task slot unhealthy >{ALERT_DEBOUNCE_SECS // 60}m "
+        f"(since {time.strftime('%H:%M:%S%z', time.localtime(since))}): {reason}"
+    )
+    log(msg)
+    # Desktop notification (best-effort)
+    try:
+        subprocess.run(
+            ["notify-send", "-u", "critical", "Gemini Bridge Alert", msg],
+            check=False,
+            timeout=5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+    # Optional T3 thread escalation (queued, never interrupts)
+    if ALERT_THREAD_ID:
+        t3_bin = HOME / ".local/bin/t3"
+        if t3_bin.exists():
+            try:
+                subprocess.run(
+                    [str(t3_bin), "thread", "send", ALERT_THREAD_ID, msg],
+                    check=False,
+                    timeout=15,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
+
+def check_probe_health() -> None:
+    """Restart gemini-task-probe.service if inactive or local gateway fails 3x."""
+    if probe_healthy():
+        _clear_file(PROBE_FAIL)
+        return
+    fails = _inc_counter(PROBE_FAIL)
+    log(f"probe health check failed ({fails}/3)")
+    if fails < 3:
+        return
+    if not cooldown_ready(LAST_PROBE_RESTART, RESTART_COOLDOWN_SECS):
+        log(f"probe restart throttled (last restart <{RESTART_COOLDOWN_SECS}s ago)")
+        return
+    LAST_PROBE_RESTART.write_text(str(int(time.time())))
+    _clear_file(PROBE_FAIL)
+    log(f"restarting {PROBE_UNIT} after 3 consecutive health failures")
+    subprocess.run(["systemctl", "--user", "restart", PROBE_UNIT], check=False, timeout=30)
 
 
 def task_slot_ready(snapshot: dict | None) -> bool:
@@ -233,14 +352,37 @@ def watch() -> int:
         clear_catalog_failure()
         verified.add(index)
 
+    check_probe_health()
+
     snapshot = health()
+    if snapshot is None:
+        fails = _inc_counter(HEALTH_FAIL)
+        log(f"bridge /health unavailable ({fails}/3)")
+        if fails >= 3:
+            if cooldown_ready(LAST_BRIDGE_RESTART, RESTART_COOLDOWN_SECS):
+                LAST_BRIDGE_RESTART.write_text(str(int(time.time())))
+                _clear_file(HEALTH_FAIL)
+                log(f"restarting hung/down {BRIDGE_UNIT} after 3 consecutive /health failures")
+                subprocess.run(["systemctl", "--user", "restart", BRIDGE_UNIT], check=False, timeout=30)
+                for _ in range(30):
+                    time.sleep(1)
+                    snap = health()
+                    if task_slot_ready(snap):
+                        clear_unhealthy_alert()
+                        log("bridge recovered and Task slot ready")
+                        return 0
+                record_unhealthy_and_maybe_alert("bridge /health still unhealthy after hang restart")
+            else:
+                log(f"bridge hang restart throttled (last restart <{RESTART_COOLDOWN_SECS}s ago)")
+                record_unhealthy_and_maybe_alert("bridge /health down (restart throttled)")
+        return 1
+
+    _clear_file(HEALTH_FAIL)
     if task_slot_ready(snapshot) and not route_changed:
+        clear_unhealthy_alert()
         close_orphan_pages(snapshot, store)
         clear_catalog_failure()
         return 0
-    if snapshot is None:
-        log("bridge health is unavailable")
-        return 1
 
     # The Task slot is failing: confirm the profile and Dev are actually valid
     # before touching the bridge (a logged-out account must not cause restarts).
@@ -252,6 +394,7 @@ def watch() -> int:
             clear_catalog_failure()
         except Exception as exc:
             log(f"catalog verification failed: {exc}")
+            record_unhealthy_and_maybe_alert(f"catalog verification failed: {exc}")
             if inflight(snapshot) != 0:
                 log("Task slot busy; deferring profile recovery")
                 return 1
@@ -297,20 +440,22 @@ def watch() -> int:
         log("Task slot not ready; waiting for inflight to drain")
         return 0
 
-    stamp = STATE_DIR / "task-profile-watch.last-restart"
     now = time.time()
-    if not route_changed and stamp.exists() and now - stamp.stat().st_mtime < 180:
-        log("bridge restart throttled (last restart <180s ago)")
+    if not route_changed and not cooldown_ready(LAST_BRIDGE_RESTART, RESTART_COOLDOWN_SECS):
+        log(f"bridge restart throttled (last restart <{RESTART_COOLDOWN_SECS}s ago)")
+        record_unhealthy_and_maybe_alert("Task slot ready=false or needs_reauth=true (restart throttled)")
         return 0
-    stamp.write_text(str(int(now)))
+    LAST_BRIDGE_RESTART.write_text(str(int(now)))
     log("restarting bridge to apply verified Task profile")
     subprocess.run(["systemctl", "--user", "restart", BRIDGE_UNIT], check=False, timeout=30)
     for _ in range(40):
         time.sleep(1)
         if task_slot_ready(health()):
+            clear_unhealthy_alert()
             log("bridge Task slot ready")
             return 0
     log("bridge Task slot still not ready after restart")
+    record_unhealthy_and_maybe_alert("Task slot still ready=false or needs_reauth=true after restart")
     return 1
 
 
