@@ -367,7 +367,7 @@ impl Relay {
         *out = tokio::sync::mpsc::unbounded_channel().0;
         let result = if sent {
             timeout(
-                Duration::from_secs(if name == CONFIRM { 240 } else { 360 }),
+                Duration::from_secs(if name == CONFIRM { 240 } else { 900 }),
                 rx,
             )
             .await
