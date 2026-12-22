@@ -1415,9 +1415,35 @@ pub async fn run_task(
         })
     };
     let result: Result<TaskReply, BridgeError> = async {
-        let (count, mut e, mut state) = tokio::select! {
-            res = session.task_fold(vars, state, observe_task) => res?,
-            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+        let mut initial_1095_retries = 0u32;
+        let (count, mut e, mut state) = loop {
+            let (count, event, next_state) = tokio::select! {
+                res = session.task_fold(vars.clone(), state, observe_task) => res?,
+                _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+            };
+            // Google's per-account burst limiter (`bardErrorCode: 1095`) rejects
+            // the turn before creating any server-side work (no requestId / no
+            // resumeToken). Backing off and retrying safely absorbs burst spikes
+            // without parking the whole Ultra account for 60s.
+            let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
+                && next_state.request.is_null()
+                && error_resume_token(&event, &resume_shared).is_none();
+            if is_clean_1095 && initial_1095_retries < 5 {
+                let wait_secs = [3u64, 6, 12, 20, 30][initial_1095_retries as usize];
+                initial_1095_retries += 1;
+                tracing::warn!(
+                    attempt = initial_1095_retries,
+                    wait_secs,
+                    "Task initial dispatch hit transient burst 1095; backing off before retry"
+                );
+                state = next_state;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                }
+                continue;
+            }
+            break (count, event, next_state);
         };
         let mut resumes = 0u32;
         let mut reattaches = 0u32;
