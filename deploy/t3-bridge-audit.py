@@ -44,7 +44,6 @@ SERVICES = (
 )
 # Patterns indicating a bridge / Gemini Task failure (worth auto-restarting once healthy)
 BRIDGE_ERROR_PATTERNS = (
-    "task outcome unknown",
     "no matching live task tool call",
     "all accounts cooling down",
     "task concurrency limit reached",
@@ -65,6 +64,8 @@ BRIDGE_ERROR_PATTERNS = (
 )
 # Exclude errors that must NOT be blindly replayed without human/code intervention
 NON_AUTO_RESTART_PATTERNS = (
+    "outcome unknown",
+    "do not replay",
     "context_length_exceeded",
     "context window",
     "blind replay of the same prompt is blocked",
@@ -170,6 +171,7 @@ def scan_journal(hours: float) -> dict:
         "target_detached": 0,
         "reattach_exhausted": 0,
         "handed_off_recovered": 0,
+        "reattach_recovered": 0,
         "resumable_1095_recovered": 0,
         "client_cancelled": 0,
     }
@@ -185,9 +187,12 @@ def scan_journal(hours: float) -> dict:
         elif "Task reattach budget exhausted" in line:
             counts["reattach_exhausted"] += 1
         elif "Recovered completed Task turn via hNvQHb" in line:
-            counts["handed_off_recovered"] += 1
-        elif "Task RESUMABLE continuation hit 1095" in line:
-            counts["resumable_1095_recovered"] += 1
+            if "resume hit 1095" in line:
+                counts["resumable_1095_recovered"] += 1
+            elif "handed off" in line:
+                counts["handed_off_recovered"] += 1
+            else:
+                counts["reattach_recovered"] += 1
         elif "Gemini Task turn failed" in line:
             if "request cancelled by client" in line:
                 counts["client_cancelled"] += 1
@@ -210,7 +215,7 @@ def is_bridge_failure(model: str, error_msg: str) -> tuple[bool, bool]:
     if any(p in err_l for p in NON_AUTO_RESTART_PATTERNS):
         return True, False
     if not err_l:
-        return is_bridge_model, True
+        return is_bridge_model, False
     matches = any(p in err_l for p in BRIDGE_ERROR_PATTERNS)
     return (matches or is_bridge_model), matches
 
