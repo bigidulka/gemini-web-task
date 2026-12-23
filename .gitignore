@@ -9,6 +9,7 @@ __pycache__/
 
 # Runtime state / logs / local secrets
 /state/
+/omp/
 *.env
 *.log
 *.cookies
