@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
-"""Hourly T3 + Gemini Bridge audit & safe auto-restart helper.
-
-Inspects:
-1. Local services (`gemini-unified-bridge`, `gemini-task-probe`, `gemini-task-profile-watch`)
-   and `http://127.0.0.1:8082/health`.
-2. Recent journald errors (`gemini-unified-bridge.service`) in the lookback window.
-3. Failed, non-archived, non-settled top-level T3 threads in `~/.t3/userdata/statev2.sqlite`
-   (read-only) that use `gemini-bridge/*` and failed due to a bridge/Task error.
-
-Actions (with `--apply`):
-- Deduplicated per `(thread_id, run_id)` via `~/.local/state/gemini-unified-bridge/t3-audit-state.json`
-  (never restarts the same failed run twice, never restarts a thread >3x in 6h, never touches
-  delegated subagent threads or non-bridge failures).
-- Restarts eligible failed top-level threads via `t3 thread send <threadId> ...` (queued) ONLY
-  when the bridge is healthy and ready.
-- Escalates unresolved/recurring bridge errors to `GEMINI_TASK_ALERT_THREAD` (deduped 2h) so
-  the canonical bridge thread can fix root causes in code.
-"""
+"""Resume open T3 chats whose latest run failed, and audit Gemini separately."""
 
 from __future__ import annotations
 
@@ -42,38 +25,6 @@ SERVICES = (
     "gemini-task-probe.service",
     "gemini-task-profile-watch.service",
 )
-# Patterns indicating a bridge / Gemini Task failure (worth auto-restarting once healthy)
-BRIDGE_ERROR_PATTERNS = (
-    "no matching live task tool call",
-    "all accounts cooling down",
-    "task concurrency limit reached",
-    "barderrorcode",
-    "1095",
-    "profile task",
-    "proteus_task",
-    "task generation error",
-    "upstream error",
-    "econnrefused",
-    "socket hang up",
-    "bad gateway",
-    "service unavailable",
-    "502",
-    "503",
-    "429",
-    "gemini-bridge",
-)
-# Exclude errors that must NOT be blindly replayed without human/code intervention
-NON_AUTO_RESTART_PATTERNS = (
-    "outcome unknown",
-    "do not replay",
-    "context_length_exceeded",
-    "context window",
-    "blind replay of the same prompt is blocked",
-    "check the signed-in task profile",
-    "terms of service",
-)
-
-
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -205,37 +156,13 @@ def scan_journal(hours: float) -> dict:
     return {"counts": counts, "top_failures": top_failures}
 
 
-def is_bridge_failure(model: str, error_msg: str) -> tuple[bool, bool]:
-    """Return (is_bridge_related, safe_to_auto_restart)."""
-    model_l = (model or "").lower()
-    err_l = (error_msg or "").lower()
-    is_bridge_model = model_l.startswith("gemini-bridge/")
-    if not is_bridge_model and "gemini-bridge" not in err_l:
-        return False, False
-    if any(p in err_l for p in NON_AUTO_RESTART_PATTERNS):
-        return True, False
-    if not err_l:
-        return is_bridge_model, False
-    matches = any(p in err_l for p in BRIDGE_ERROR_PATTERNS)
-    return (matches or is_bridge_model), matches
-
-
-def scan_t3_failed_threads(lookback_hours: float) -> list[dict]:
-    if not T3_DB.exists():
-        return []
-    cutoff_iso = (now_utc() - dt.timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
     conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
             """
-            SELECT t.thread_id, t.title, r.run_id, r.ordinal, r.completed_at,
-                   json_extract(t.payload_json, '$.modelSelection.model') AS model,
-                   json_extract(t.payload_json, '$.settledAt') AS settled_at,
-                   json_extract(t.payload_json, '$.parentThreadId') AS parent_id,
-                   (SELECT json_extract(i.payload_json, '$.failure.message')
-                    FROM orchestration_v2_projection_turn_items i
-                    WHERE i.run_id = r.run_id AND i.type = 'error'
-                    ORDER BY i.ordinal DESC LIMIT 1) AS err_msg
+            SELECT t.thread_id, t.title, r.run_id, r.ordinal
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
               AND r.ordinal = (
@@ -244,37 +171,17 @@ def scan_t3_failed_threads(lookback_hours: float) -> list[dict]:
               )
             WHERE r.status = 'failed'
               AND t.archived_at IS NULL AND t.deleted_at IS NULL
-              AND r.completed_at >= ?
-            ORDER BY r.completed_at DESC
-            LIMIT 50
+              AND json_extract(t.payload_json, '$.settledAt') IS NULL
+              AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
+              AND t.thread_id NOT LIKE 'thread:delegated-task:%'
+              AND (? IS NULL OR t.thread_id = ?)
+            ORDER BY r.completed_at
             """,
-            (cutoff_iso,),
-        ).fetchall()
+            (thread_id, thread_id),
+        )
+        return [dict(row) for row in rows]
     finally:
         conn.close()
-
-    results = []
-    for tid, title, run_id, ordinal, completed_at, model, settled_at, parent_id, err_msg in rows:
-        is_delegated = tid.startswith("thread:delegated-task:") or bool(parent_id)
-        is_settled = bool(settled_at)
-        bridge_rel, safe_restart = is_bridge_failure(model or "", err_msg or "")
-        if not bridge_rel:
-            continue
-        results.append(
-            {
-                "thread_id": tid,
-                "title": (title or "")[:80],
-                "run_id": run_id,
-                "ordinal": ordinal,
-                "completed_at": completed_at,
-                "model": model,
-                "delegated": is_delegated,
-                "settled": is_settled,
-                "error": (err_msg or "")[:200],
-                "eligible_auto_restart": (not is_delegated) and (not is_settled) and safe_restart,
-            }
-        )
-    return results
 
 
 def send_t3_message(thread_id: str, message: str) -> tuple[bool, str]:
@@ -307,7 +214,7 @@ def main() -> int:
     services = check_services()
     health = fetch_health()
     journal = scan_journal(args.lookback_hours)
-    failed_threads = scan_t3_failed_threads(args.lookback_hours)
+    failed_threads = scan_t3_failed_threads()
 
     task_slots_ready = any(
         a.get("task_profile") and a.get("ready") and not a.get("needs_reauth")
@@ -318,10 +225,8 @@ def main() -> int:
     restarted: list[dict] = []
     skipped: list[dict] = []
 
-    if args.apply and services_ok:
+    if args.apply:
         for item in failed_threads:
-            if not item["eligible_auto_restart"]:
-                continue
             tid = item["thread_id"]
             run_key = f"{tid}::{item['run_id']}"
             if run_key in (state.get("restarted_runs") or {}):
@@ -331,15 +236,19 @@ def main() -> int:
             if len(recent) >= 3:
                 skipped.append({"thread_id": tid, "reason": "rate_capped_3_in_6h"})
                 continue
+            if scan_t3_failed_threads(tid) != [item]:
+                continue
             prompt = (
-                "Авто-аудит `gemini-unified-bridge` обнаружил падение прошлого хода из-за ошибки моста "
-                f"(`{item['error'][:120]}`). Мост сейчас в норме — перепроверь текущее состояние на диске/в сервисах "
-                "и продолжи прерванную задачу с того места, где остановился."
+                "Прошлый ход завершился со статусом failed. Проверь, что уже сделано, "
+                "и продолжи с места остановки в рамках исходного поручения. "
+                "Не повторяй выполненные действия или операции с неизвестным результатом. "
+                "Если задача закрыта или отменена, ничего не запускай."
             )
             ok, detail = send_t3_message(tid, prompt)
             if ok:
                 state.setdefault("restarted_runs", {})[run_key] = now_ts
                 state.setdefault("thread_restarts", {}).setdefault(tid, []).append(now_ts)
+                save_state(state)
                 restarted.append({"thread_id": tid, "title": item["title"], "run": item["ordinal"]})
             else:
                 skipped.append({"thread_id": tid, "reason": f"send_failed:{detail}"})
@@ -355,13 +264,6 @@ def main() -> int:
         anomalies.append(f"reattach_exhausted={jc['reattach_exhausted']}")
     if jc.get("failed_turns", 0) >= 3:
         anomalies.append(f"failed_turns={jc['failed_turns']} top={journal.get('top_failures', [])[:2]}")
-    unrecovered_top = [
-        f for f in failed_threads
-        if not f["delegated"] and not f["settled"] and not f["eligible_auto_restart"]
-    ]
-    if unrecovered_top:
-        anomalies.append(f"non_auto_restartable_threads={len(unrecovered_top)}")
-
     escalated = False
     if args.apply and anomalies and args.alert_thread:
         sig = "|".join(sorted(a.split("=")[0] for a in anomalies))
@@ -393,7 +295,7 @@ def main() -> int:
         "inflight": sum((a.get("inflight") or 0) for a in (health.get("accounts") or [])),
         "journal_counts": jc,
         "top_failures": journal.get("top_failures", [])[:4],
-        "failed_bridge_threads": len(failed_threads),
+        "failed_open_chats": len(failed_threads),
         "restarted": restarted,
         "skipped": skipped,
         "anomalies": anomalies,
