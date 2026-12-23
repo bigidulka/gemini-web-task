@@ -724,6 +724,19 @@ impl Pool {
                     })?;
                     continue;
                 }
+                // A short account cooldown ends without a lease release notification.
+                // Recheck the same route within the original admission deadline.
+                Pick::Cooling(wait) if task && wait <= QUOTA_COOLDOWN_SECS
+                    && self.slots.iter().enumerate().any(|(i, slot)| {
+                        let now = crate::account::now_unix();
+                        !exclude.contains(&i) && !slot.needs_reauth.load(Ordering::Relaxed)
+                            && slot.cooldown_until.load(Ordering::Relaxed) > now
+                            && slot.model_blocked_until(now, model_key).is_none()
+                    }) && tokio::time::Instant::now() + std::time::Duration::from_secs(wait as u64) <= deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
+                    continue;
+                }
                 Pick::Cooling(wait) => {
                     return Err(first_error.unwrap_or_else(|| {
                         BridgeError::Quota(format!("all accounts cooling down, retry in {wait}s"))
@@ -3130,7 +3143,12 @@ mod tests {
         .unwrap();
         assert_eq!(lease.idx, 1);
         assert_eq!(slot.inflight.load(Ordering::Relaxed), max_inflight());
-        slot.cooldown_until.store(crate::account::now_unix() + 60, Ordering::Relaxed);
+        drop(lease);
+        slot.cooldown_until.store(crate::account::now_unix() + 1, Ordering::Relaxed);
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(3), acquire()).await.unwrap().unwrap();
+        assert_eq!(resumed.idx, 1);
+        drop(resumed);
+        slot.cooldown_until.store(crate::account::now_unix() + 600, Ordering::Relaxed);
         assert!(matches!(tokio::time::timeout(short, acquire()).await, Ok(Err(BridgeError::Quota(_)))));
     }
 
