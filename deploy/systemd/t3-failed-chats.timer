@@ -1,0 +1,9 @@
+[Unit]
+Description=Check open T3 chats every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:30
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

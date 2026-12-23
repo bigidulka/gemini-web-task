@@ -1,0 +1,6 @@
+[Unit]
+Description=Resume failed open T3 chats
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/Projects/services/gemini-web-task/deploy/t3-bridge-audit.py --apply --chats-only

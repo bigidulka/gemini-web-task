@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -25,6 +26,8 @@ SERVICES = (
     "gemini-task-probe.service",
     "gemini-task-profile-watch.service",
 )
+
+
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -162,7 +165,8 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT t.thread_id, t.title, r.run_id, r.ordinal
+            SELECT t.thread_id, t.title, r.run_id, r.ordinal,
+                   json_extract(t.payload_json, '$.modelSelection.model') AS model
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
               AND r.ordinal = (
@@ -206,18 +210,25 @@ def main() -> int:
     ap.add_argument("--lookback-hours", type=float, default=2.0)
     ap.add_argument("--apply", action="store_true", help="Restart eligible failed threads and escalate persistent issues")
     ap.add_argument("--alert-thread", default=os.environ.get("GEMINI_TASK_ALERT_THREAD", "").strip())
+    ap.add_argument("--chats-only", action="store_true")
     args = ap.parse_args()
+
+    if args.apply:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock = (STATE_DIR / "t3-audit.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
 
     state = load_state()
     now_ts = int(now_utc().timestamp())
 
-    services = check_services()
+    services = {} if args.chats_only else check_services()
     health = fetch_health()
-    journal = scan_journal(args.lookback_hours)
+    journal = {} if args.chats_only else scan_journal(args.lookback_hours)
     failed_threads = scan_t3_failed_threads()
 
     task_slots_ready = any(
         a.get("task_profile") and a.get("ready") and not a.get("needs_reauth")
+        and not (a.get("cooldown_secs") or 0)
         for a in (health.get("accounts") or [])
     )
     services_ok = all(v == "active" for v in services.values()) and health.get("ok") and task_slots_ready
@@ -236,6 +247,14 @@ def main() -> int:
             if len(recent) >= 3:
                 skipped.append({"thread_id": tid, "reason": "rate_capped_3_in_6h"})
                 continue
+            if recent and now_ts - max(recent) < 120:
+                skipped.append({"thread_id": tid, "reason": "retry_backoff"})
+                continue
+            if (item["model"] or "").startswith("gemini-bridge/gemini-task") and (
+                not services_ok or restarted
+            ):
+                skipped.append({"thread_id": tid, "reason": "wait_for_bridge_slot"})
+                continue
             if scan_t3_failed_threads(tid) != [item]:
                 continue
             prompt = (
@@ -252,6 +271,11 @@ def main() -> int:
                 restarted.append({"thread_id": tid, "title": item["title"], "run": item["ordinal"]})
             else:
                 skipped.append({"thread_id": tid, "reason": f"send_failed:{detail}"})
+
+    if args.chats_only:
+        print(json.dumps({"failed": len(failed_threads), "sent": len(restarted),
+                          "skipped": [i["reason"].split(":")[0] for i in skipped]}))
+        return 0
 
     # Detect recurring/code-level bridge issues that need attention in the canonical bridge thread
     jc = journal.get("counts") or {}
