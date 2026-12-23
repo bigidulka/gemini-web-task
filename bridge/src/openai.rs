@@ -501,6 +501,12 @@ pub fn cooldown_for(err: &BridgeError, streak: u32) -> i64 {
         BridgeError::Quota(msg) => {
             if msg.to_ascii_lowercase().contains("usage limit") {
                 MODEL_QUOTA_COOLDOWN_SECS
+            } else if msg.contains("1095") {
+                // Transient Gemini Task burst limiter (`bardErrorCode: 1095`)
+                // is already paced by per-account `DispatchGate` FIFO queueing;
+                // parking the whole account for 60s would reject unrelated
+                // threads with HTTP 429 before they even reach the queue.
+                0
             } else {
                 retry_after_secs(msg).unwrap_or(QUOTA_COOLDOWN_SECS)
             }
@@ -2908,6 +2914,17 @@ mod tests {
                 0
             ),
             42
+        );
+        // Transient Task burst 1095 is paced by per-account DispatchGate FIFO,
+        // so it must not park the account for 60s and 429 unrelated threads.
+        assert_eq!(
+            cooldown_for(
+                &BridgeError::Quota(
+                    r#"Task generation error (quota): null {"code":8.0,"bardErrorCode":1095.0,"message":"Resource has been exhausted (e.g. check quota)."}"#.into()
+                ),
+                0
+            ),
+            0
         );
         // Transient upstream hiccups and auth states.
         assert_eq!(

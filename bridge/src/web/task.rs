@@ -2038,6 +2038,44 @@ pub async fn run_task_gated(
                 e = next;
                 continue;
             }
+            if reattach_error_is_1095(&next, n) || reattach_error_is_invalid_token(&next, n) {
+                if let Some(gate) = &dispatch_gate {
+                    let mut guard = gate.inner.lock().await;
+                    let wait = gate.on_1095(&mut guard);
+                    tracing::warn!(
+                        wait_secs = wait.as_secs(),
+                        "Task RESUMABLE continuation hit 1095/expired token; engaging FIFO gate and polling hNvQHb"
+                    );
+                }
+                let poll_cid = g["conversationId"]
+                    .as_str()
+                    .filter(|s| s.starts_with("c_"))
+                    .or_else(|| state.chat.as_str().filter(|s| s.starts_with("c_")))
+                    .map(str::to_owned);
+                let poll_rid = g["requestId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| state.request.as_str().filter(|s| !s.is_empty()))
+                    .map(str::to_owned);
+                if let (Some(poll_cid), Some(poll_rid)) = (poll_cid, poll_rid) {
+                    if let Some(recovered) = poll_committed_turn(
+                        session,
+                        &poll_cid,
+                        &poll_rid,
+                        &turn.effort,
+                        "resume hit 1095",
+                        started,
+                        &mut state.last_event,
+                        &cancel,
+                        &stop_giveup,
+                    )
+                    .await?
+                    {
+                        e = recovered;
+                        break;
+                    }
+                }
+            }
             check_generation(&next)?;
             if g["conversationId"] != n["conversationId"] || g["requestId"] != n["requestId"] {
                 return Err(BridgeError::Upstream(
