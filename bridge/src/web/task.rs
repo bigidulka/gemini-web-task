@@ -570,13 +570,14 @@ async fn poll_committed_turn(
         reason,
         "Polling committed Task turn via hNvQHb"
     );
+    let polling_since = Instant::now();
     let mut consecutive_poll_errors = 0u32;
     let mut polls = 0u32;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(BridgeError::Cancelled);
         }
-        if polls >= 90 || started.elapsed() >= TASK_MAX_TURN_DURATION {
+        if polling_since.elapsed() >= Duration::from_secs(1800) || started.elapsed() >= TASK_MAX_TURN_DURATION {
             return Err(BridgeError::TaskIndeterminate(format!(
                 "Task {reason} and did not finish polling in time; outcome unknown, do not replay the prompt"
             )));
@@ -618,7 +619,7 @@ async fn poll_committed_turn(
             }
         }
         polls += 1;
-        let wait = Duration::from_secs(if polls < 6 { 3 } else { 5 });
+        let wait = Duration::from_secs(match polls { 0..=5 => 3, 6..=30 => 5, _ => 15 });
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
@@ -1538,100 +1539,106 @@ pub async fn run_task_gated(
         })
     };
     let result: Result<TaskReply, BridgeError> = async {
-        let mut initial_1095_retries = 0u32;
-        let max_1095_wait = Duration::from_secs(
-            std::env::var("GEMINI_TASK_1095_QUEUE_MAX_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|n| *n >= 60 && *n <= 3600)
-                // Allow a full queue of 12 starts at 120s spacing plus retries.
-                .unwrap_or(1800),
-        );
-        let dispatch_started = Instant::now();
-        let (count, mut e, mut state) = loop {
-            // Acquire the per-account FIFO dispatch gate if provided. When the
-            // account is healthy (`streak_1095 == 0`), we only hold the gate
-            // briefly to stamp `base_spacing`, so up to 12 tasks stream in
-            // parallel. When Google returns 1095, the gate holds the queue in
-            // FIFO order until the window reopens so tasks run one-after-another
-            // without hammering Google or failing user threads.
-            let mut gate_guard = match &dispatch_gate {
-                Some(gate) => Some(gate.wait_turn(&cancel, &stop_giveup).await?),
-                None => None,
-            };
-            let hold_gate_during_dispatch = gate_guard
-                .as_ref()
-                .is_some_and(|g| g.streak_1095 > 0);
-            if !hold_gate_during_dispatch {
-                if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
-                    gate.on_accepted(&mut g);
-                }
-            }
-            // During recovery serialize starts, not entire multi-minute streams.
-            let (accepted, mut ack) = tokio::sync::oneshot::channel();
-            state.accepted = hold_gate_during_dispatch.then_some(accepted);
-            let fold = session.task_fold(vars.clone(), state, observe_task);
-            tokio::pin!(fold);
-            let (count, event, mut next_state) = tokio::select! {
-                res = &mut fold => res?,
-                Ok(()) = &mut ack, if hold_gate_during_dispatch => {
+        // A card response starts a new request too. Retry only its exact payload
+        // after a clean rejection, never the original command or a committed turn.
+        let dispatch = async |vars: Value, mut state: TaskVisible| {
+            let mut initial_1095_retries = 0u32;
+            let max_1095_wait = Duration::from_secs(
+                std::env::var("GEMINI_TASK_1095_QUEUE_MAX_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|n| *n >= 60 && *n <= 3600)
+                    // Allow a full queue of 12 starts at 120s spacing plus retries.
+                    .unwrap_or(1800),
+            );
+            let dispatch_started = Instant::now();
+            loop {
+                // Acquire the per-account FIFO dispatch gate if provided. When the
+                // account is healthy (`streak_1095 == 0`), we only hold the gate
+                // briefly to stamp `base_spacing`, so up to 12 tasks stream in
+                // parallel. When Google returns 1095, the gate holds the queue in
+                // FIFO order until the window reopens so tasks run one-after-another
+                // without hammering Google or failing user threads.
+                let mut gate_guard = match &dispatch_gate {
+                    Some(gate) => Some(gate.wait_turn(&cancel, &stop_giveup).await?),
+                    None => None,
+                };
+                let hold_gate_during_dispatch = gate_guard
+                    .as_ref()
+                    .is_some_and(|g| g.streak_1095 > 0);
+                if !hold_gate_during_dispatch {
                     if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
                         gate.on_accepted(&mut g);
                     }
-                    tokio::select! {
-                        res = &mut fold => res?,
-                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-                    }
                 }
-                _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-            };
-            next_state.accepted = None;
-            let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
-                && next_state.request.is_null()
-                && error_resume_token(&event, &resume_shared).is_none();
-            if is_clean_1095 {
-                let wait = if let Some(gate) = &dispatch_gate {
-                    let mut g = match gate_guard.take() {
-                        Some(g) => g,
-                        None => gate.inner.lock().await,
-                    };
-                    gate.on_1095(&mut g)
-                } else {
-                    DispatchGate::backoff_for_streak(initial_1095_retries + 1)
-                };
-                if dispatch_started.elapsed() + wait <= max_1095_wait {
-                    initial_1095_retries += 1;
-                    tracing::warn!(
-                        attempt = initial_1095_retries,
-                        wait_secs = wait.as_secs(),
-                        elapsed_secs = dispatch_started.elapsed().as_secs(),
-                        "Task initial dispatch hit 1095; waiting in FIFO queue for next slot"
-                    );
-                    state = next_state;
-                    // When dispatch_gate is present, the next loop iteration
-                    // sleeps inside `gate.wait_turn()` in strict FIFO order.
-                    if dispatch_gate.is_none() {
+                // During recovery serialize starts, not entire multi-minute streams.
+                let (accepted, mut ack) = tokio::sync::oneshot::channel();
+                state.accepted = hold_gate_during_dispatch.then_some(accepted);
+                let fold = session.task_fold(vars.clone(), state, observe_task);
+                tokio::pin!(fold);
+                let (count, event, mut next_state) = tokio::select! {
+                    res = &mut fold => res?,
+                    Ok(()) = &mut ack, if hold_gate_during_dispatch => {
+                        if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                            gate.on_accepted(&mut g);
+                        }
                         tokio::select! {
-                            _ = tokio::time::sleep(wait) => {}
+                            res = &mut fold => res?,
                             _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
                         }
                     }
-                    continue;
+                    _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                };
+                next_state.accepted = None;
+                let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
+                    && next_state.request.is_null()
+                    && event["data"]["generate"]["requestId"].is_null()
+                    && error_resume_token(&event, &resume_shared).is_none();
+                if is_clean_1095 {
+                    let wait = if let Some(gate) = &dispatch_gate {
+                        let mut g = match gate_guard.take() {
+                            Some(g) => g,
+                            None => gate.inner.lock().await,
+                        };
+                        gate.on_1095(&mut g)
+                    } else {
+                        DispatchGate::backoff_for_streak(initial_1095_retries + 1)
+                    };
+                    if dispatch_started.elapsed() + wait <= max_1095_wait {
+                        initial_1095_retries += 1;
+                        tracing::warn!(
+                            attempt = initial_1095_retries,
+                            wait_secs = wait.as_secs(),
+                            elapsed_secs = dispatch_started.elapsed().as_secs(),
+                            "Task initial dispatch hit 1095; waiting in FIFO queue for next slot"
+                        );
+                        state = next_state;
+                        // When dispatch_gate is present, the next loop iteration
+                        // sleeps inside `gate.wait_turn()` in strict FIFO order.
+                        if dispatch_gate.is_none() {
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait) => {}
+                                _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                            }
+                        }
+                        continue;
+                    }
+                    tracing::warn!(
+                        retries = initial_1095_retries,
+                        elapsed_secs = dispatch_started.elapsed().as_secs(),
+                        next_wait_secs = wait.as_secs(),
+                        budget_secs = max_1095_wait.as_secs(),
+                        "Task initial dispatch exhausted 1095 retry budget"
+                    );
+                } else if !next_state.request.is_null() {
+                    if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                        gate.on_accepted(&mut g);
+                    }
                 }
-                tracing::warn!(
-                    retries = initial_1095_retries,
-                    elapsed_secs = dispatch_started.elapsed().as_secs(),
-                    next_wait_secs = wait.as_secs(),
-                    budget_secs = max_1095_wait.as_secs(),
-                    "Task initial dispatch exhausted 1095 retry budget"
-                );
-            } else if !next_state.request.is_null() {
-                if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
-                    gate.on_accepted(&mut g);
-                }
+                return Ok::<_, BridgeError>((count, event, next_state));
             }
-            break (count, event, next_state);
         };
+        let (count, mut e, mut state) = dispatch(vars, state).await?;
         let mut resumes = 0u32;
         let mut reattaches = 0u32;
         let mut disconnected_at = None;
@@ -1908,10 +1915,7 @@ pub async fn run_task_gated(
                     if let Ok(mut resume) = state.resume.lock() {
                         *resume = None;
                     }
-                    let (_, event, updated) = tokio::select! {
-                        res = session.task_fold(next, state, observe_task) => res?,
-                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-                    };
+                    let (_, event, updated) = dispatch(next, state).await?;
                     e = event;
                     state = updated;
                     continue;
@@ -1954,10 +1958,7 @@ pub async fn run_task_gated(
                     if let Ok(mut resume) = state.resume.lock() {
                         *resume = None;
                     }
-                    let (_, event, updated) = tokio::select! {
-                        res = session.task_fold(next, state, observe_task) => res?,
-                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-                    };
+                    let (_, event, updated) = dispatch(next, state).await?;
                     e = event;
                     state = updated;
                     continue;
@@ -2005,10 +2006,7 @@ pub async fn run_task_gated(
                         if let Ok(mut resume) = state.resume.lock() {
                             *resume = None;
                         }
-                        let (_, event, updated) = tokio::select! {
-                            res = session.task_fold(next, state, observe_task) => res?,
-                            _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
-                        };
+                        let (_, event, updated) = dispatch(next, state).await?;
                         e = event;
                         state = updated;
                         continue;
