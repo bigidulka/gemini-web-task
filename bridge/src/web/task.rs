@@ -1389,13 +1389,13 @@ impl DispatchGate {
 
     pub fn on_accepted(&self, guard: &mut DispatchGateState) {
         if guard.streak_1095 > 0 {
-            // Accepted while recovering from 1095: keep a short recovery spacing
-            // and step the streak down gradually rather than unleashing a burst.
+            // Decay one backoff step per acceptance. Probing after just 15s
+            // at sustained limits repeatedly rejected the next queued turn.
             guard.streak_1095 = guard.streak_1095.saturating_sub(1);
             let pace = if guard.streak_1095 == 0 {
                 self.base_spacing
             } else {
-                Duration::from_secs(15)
+                Self::backoff_for_streak(guard.streak_1095)
             };
             guard.next_at = Some(tokio::time::Instant::now() + pace);
         } else if !self.base_spacing.is_zero() {
@@ -1544,7 +1544,8 @@ pub async fn run_task_gated(
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|n| *n >= 60 && *n <= 3600)
-                .unwrap_or(900),
+                // Allow a full queue of 12 starts at 120s spacing plus retries.
+                .unwrap_or(1800),
         );
         let dispatch_started = Instant::now();
         let (count, mut e, mut state) = loop {
@@ -1617,6 +1618,13 @@ pub async fn run_task_gated(
                     }
                     continue;
                 }
+                tracing::warn!(
+                    retries = initial_1095_retries,
+                    elapsed_secs = dispatch_started.elapsed().as_secs(),
+                    next_wait_secs = wait.as_secs(),
+                    budget_secs = max_1095_wait.as_secs(),
+                    "Task initial dispatch exhausted 1095 retry budget"
+                );
             } else if !next_state.request.is_null() {
                 if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
                     gate.on_accepted(&mut g);
@@ -2992,7 +3000,13 @@ mod tests {
         assert_eq!(gate.on_1095(&mut g), Duration::from_secs(60));
         assert_eq!(gate.on_1095(&mut g), Duration::from_secs(90));
         assert_eq!(gate.on_1095(&mut g), Duration::from_secs(120));
-        gate.on_accepted(&mut g);
-        assert_eq!(g.streak_1095, 4);
+        for delay in [90, 60, 30, 15, 0] {
+            let before = tokio::time::Instant::now();
+            gate.on_accepted(&mut g);
+            let spacing = if delay == 0 { gate.base_spacing } else { Duration::from_secs(delay) };
+            assert!(g.next_at.unwrap() >= before + spacing);
+            assert!(g.next_at.unwrap() <= tokio::time::Instant::now() + spacing);
+        }
+        assert_eq!(g.streak_1095, 0);
     }
 }
