@@ -540,6 +540,16 @@ fn reattach_error_is_1095(next_event: &Value, n: &Value) -> bool {
     raw.contains("1095")
 }
 
+// A rejected start can carry an empty string instead of a null request ID.
+// Never retry a populated or unrecognized ID, or a turn already seen on stream.
+fn uncommitted_1095(event: &Value, observed_request: &Value) -> bool {
+    let g = &event["data"]["generate"];
+    observed_request.is_null()
+        && (g["requestId"].is_null() || g["requestId"].as_str() == Some(""))
+        && g["turn"].is_null()
+        && reattach_error_is_1095(event, g)
+}
+
 fn reattach_error_is_invalid_token(next_event: &Value, n: &Value) -> bool {
     let err = &n["error"];
     if err["message"]
@@ -1590,9 +1600,7 @@ pub async fn run_task_gated(
                     _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
                 };
                 next_state.accepted = None;
-                let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
-                    && next_state.request.is_null()
-                    && event["data"]["generate"]["requestId"].is_null()
+                let is_clean_1095 = uncommitted_1095(&event, &next_state.request)
                     && error_resume_token(&event, &resume_shared).is_none();
                 if is_clean_1095 {
                     let wait = if let Some(gate) = &dispatch_gate {
@@ -2968,6 +2976,20 @@ mod tests {
         assert!(!reattach_exhausted(0, Duration::ZERO));
         assert!(reattach_exhausted(1, TASK_MAX_UNAVAILABLE_ELAPSED));
         assert!(reattach_exhausted(TASK_MAX_UNAVAILABLE_REATTACHES, Duration::ZERO));
+    }
+
+    #[test]
+    fn rejected_start_accepts_empty_id_but_never_replays_a_turn() {
+        let mut event = json!({"data":{"generate":{"requestId":"","turn":null,
+            "error":{"bardErrorCode":1095.0}}}});
+        assert!(uncommitted_1095(&event, &Value::Null));
+        assert!(!uncommitted_1095(&event, &json!("r_seen")));
+        event["data"]["generate"]["requestId"] = json!("r_live");
+        assert!(!uncommitted_1095(&event, &Value::Null));
+        event["data"]["generate"]["requestId"] = Value::Null;
+        assert!(uncommitted_1095(&event, &Value::Null));
+        event["data"]["generate"]["turn"] = json!({});
+        assert!(!uncommitted_1095(&event, &Value::Null));
     }
 
     #[test]
