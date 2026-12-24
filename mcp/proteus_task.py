@@ -225,8 +225,16 @@ RUN_STREAM_JS = r"""async ({expected,operation,body,model,binding})=>{
     if (!authed) { send({done:true, stage:"identity", err:"auth"}); return; }
     const base="/_/BardChatUi/graphql";
     let csrf;
-    try { csrf = await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"}); }
-    catch(e){ send({done:true, stage:"start", err:"xsrf:network"}); return; }
+    // Only the preflight GET is safe to retry. Never repeat the Task POST.
+    for (let attempt=0; attempt<3; attempt++) {
+        try {
+            csrf = await fetch(base+"/xsrfToken",{redirect:"error",cache:"no-store"});
+            break;
+        } catch(e) {
+            if (attempt===2) { send({done:true, stage:"start", err:"xsrf:network"}); return; }
+            await new Promise(r=>setTimeout(r, 1000*(attempt+1)));
+        }
+    }
     if(!csrf.ok){ send({done:true, stage:"start", err:`xsrf:${csrf.status}`}); return; }
     const headers={"content-type":"application/json","accept":"application/json",
         "X-Framework-XSRF-Token":(await csrf.text()).trim()};

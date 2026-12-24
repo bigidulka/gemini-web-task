@@ -974,6 +974,7 @@ fn resume_input(g: &Value, client_turn: &Value) -> Result<Value, BridgeError> {
 // -- Stream state observed from cumulative GraphQL snapshots --
 
 struct TaskVisible {
+    accepted: Option<tokio::sync::oneshot::Sender<()>>,
     chat: Value,
     request: Value,
     sent: String,
@@ -998,6 +999,9 @@ impl TaskVisible {
             || g["phase"] == "REQUIRES_CLIENT_ACTION"
         {
             return false;
+        }
+        if let Some(accepted) = self.accepted.take() {
+            let _ = accepted.send(());
         }
         self.last_event = Instant::now();
         if self.request.is_null() {
@@ -1470,6 +1474,7 @@ pub async fn run_task_gated(
     };
     let resume_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut state = TaskVisible {
+        accepted: None,
         chat: cid.clone(),
         request: Value::Null,
         sent: String::new(),
@@ -1561,10 +1566,25 @@ pub async fn run_task_gated(
                     gate.on_accepted(&mut g);
                 }
             }
-            let (count, event, next_state) = tokio::select! {
-                res = session.task_fold(vars.clone(), state, observe_task) => res?,
+            // During recovery serialize starts, not entire multi-minute streams.
+            let (accepted, mut ack) = tokio::sync::oneshot::channel();
+            state.accepted = hold_gate_during_dispatch.then_some(accepted);
+            let fold = session.task_fold(vars.clone(), state, observe_task);
+            tokio::pin!(fold);
+            let (count, event, mut next_state) = tokio::select! {
+                res = &mut fold => res?,
+                Ok(()) = &mut ack, if hold_gate_during_dispatch => {
+                    if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                        gate.on_accepted(&mut g);
+                    }
+                    tokio::select! {
+                        res = &mut fold => res?,
+                        _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
+                    }
+                }
                 _ = stop_giveup.notified() => return Err(BridgeError::Cancelled),
             };
+            next_state.accepted = None;
             let is_clean_1095 = reattach_error_is_1095(&event, &event["data"]["generate"])
                 && next_state.request.is_null()
                 && error_resume_token(&event, &resume_shared).is_none();
@@ -1597,8 +1617,10 @@ pub async fn run_task_gated(
                     }
                     continue;
                 }
-            } else if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
-                gate.on_accepted(&mut g);
+            } else if !next_state.request.is_null() {
+                if let (Some(gate), Some(mut g)) = (&dispatch_gate, gate_guard.take()) {
+                    gate.on_accepted(&mut g);
+                }
             }
             break (count, event, next_state);
         };
@@ -2625,6 +2647,7 @@ mod tests {
     fn snapshot_emits_reasoning_and_text_deltas() {
         let mut msg = Value::Null;
         let mut state = TaskVisible {
+            accepted: None,
             chat: msg.take(),
             request: Value::Null,
             sent: String::new(),
@@ -2639,11 +2662,16 @@ mod tests {
         let g = json!({"conversationId":"c_test","requestId":"r_test","phase":"STREAMING","turn":{"response":{
             "modelResponses":[{"thoughts":{"thoughtSteps":[{"thoughtBody":"Plan\n\n"}]},"textResponse":{"text":"Hi"}}]
         }}});
+        let (accepted, mut ack) = tokio::sync::oneshot::channel();
+        state.accepted = Some(accepted);
+        state.emit(&Value::Null);
+        assert!(ack.try_recv().is_err());
         let mut card = g.clone();
         let url = " \n\nhttp://googleusercontent.com/action_card_content/example";
         for n in 1..=url.len() {
             card["turn"]["response"]["modelResponses"][0]["textResponse"]["text"] = json!(&url[..n]);
             state.emit(&card);
+            if n == 1 { assert_eq!(ack.try_recv(), Ok(())); }
             assert!(state.sent.is_empty());
         }
         assert!(action_card(url, false));
@@ -2675,6 +2703,7 @@ mod tests {
     fn accepted_snapshot_records_provisional_cursor() {
         let observed = Arc::new(Mutex::new(None));
         let mut state = TaskVisible {
+            accepted: None,
             chat: Value::Null,
             request: Value::Null,
             sent: String::new(),
