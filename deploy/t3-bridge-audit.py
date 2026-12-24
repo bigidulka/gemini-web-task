@@ -166,7 +166,12 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
         rows = conn.execute(
             """
             SELECT t.thread_id, t.title, r.run_id, r.ordinal,
-                   json_extract(t.payload_json, '$.modelSelection.model') AS model
+                   json_extract(t.payload_json, '$.modelSelection.model') AS model,
+                   EXISTS (
+                       SELECT 1 FROM orchestration_v2_projection_turn_items i
+                       WHERE i.run_id = r.run_id AND i.type = 'error'
+                         AND json_extract(i.payload_json, '$.failure.message') LIKE '%outcome unknown%'
+                   ) AS uncertain
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
               AND r.ordinal = (
@@ -263,6 +268,14 @@ def main() -> int:
                 "Не повторяй выполненные действия или операции с неизвестным результатом. "
                 "Если задача закрыта или отменена, ничего не запускай."
             )
+            if item["uncertain"]:
+                prompt = (
+                    "После обрыва результат предыдущего хода неизвестен. Сначала только чтением "
+                    "сверь историю, фактическое состояние и незавершённые операции. "
+                    "Не повторяй прошлый запрос. Продолжай только с подтверждённого места, "
+                    "если предыдущая работа остановлена и следующий шаг точно не выполнен. "
+                    "Иначе сообщи, что удалось установить, без новых действий."
+                )
             ok, detail = send_t3_message(tid, prompt)
             if ok:
                 state.setdefault("restarted_runs", {})[run_key] = now_ts

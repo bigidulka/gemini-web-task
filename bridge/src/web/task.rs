@@ -664,6 +664,11 @@ fn synthesize_polled_final(
 const TASK_MAX_UNAVAILABLE_REATTACHES: u32 = 12;
 const TASK_MAX_UNAVAILABLE_ELAPSED: Duration = Duration::from_secs(180);
 
+fn reattach_exhausted(attempts: u32, outage: Duration) -> bool {
+    attempts >= TASK_MAX_UNAVAILABLE_REATTACHES || outage >= TASK_MAX_UNAVAILABLE_ELAPSED
+}
+
+
 fn unavailable_backoff(attempt: u32) -> Duration {
     let secs = [1u64, 2, 3, 5, 8, 10, 15, 15, 20, 20, 30, 30]
         .get(attempt as usize)
@@ -1599,6 +1604,7 @@ pub async fn run_task_gated(
         };
         let mut resumes = 0u32;
         let mut reattaches = 0u32;
+        let mut disconnected_at = None;
         let started = Instant::now();
         let _ = count;
         loop {
@@ -1607,24 +1613,6 @@ pub async fn run_task_gated(
                 if cancel.load(Ordering::SeqCst) {
                     return Err(BridgeError::Cancelled);
                 }
-                if reattaches >= TASK_MAX_UNAVAILABLE_REATTACHES
-                    || state.last_event.elapsed() >= TASK_MAX_UNAVAILABLE_ELAPSED
-                {
-                    tracing::error!(
-                        reattaches,
-                        idle_ms = state.last_event.elapsed().as_millis(),
-                        cause, "Task reattach budget exhausted; outcome unknown"
-                    );
-                    return Err(BridgeError::TaskIndeterminate(format!(
-                        "Task hit {cause} and could not be reattached after {reattaches} attempts; outcome unknown, do not replay the prompt"
-                    )));
-                }
-                let Some(token) = error_resume_token(&e, &resume_shared) else {
-                    tracing::error!(cause, "Task interrupted without a resumeToken; outcome unknown");
-                    return Err(BridgeError::TaskIndeterminate(
-                        format!("Task hit {cause} before a resumeToken was observed; outcome unknown, do not replay the prompt"),
-                    ));
-                };
                 let ge = &e["data"]["generate"];
                 if let Some(err_cid) = ge["conversationId"].as_str().filter(|s| !s.is_empty()) {
                     if !cid.is_null() && cid != err_cid {
@@ -1647,6 +1635,40 @@ pub async fn run_task_gated(
                         return Err(BridgeError::Upstream("Task changed request".into()));
                     }
                 }
+                // Queueing and time spent in a live stream precede the outage.
+                let outage = disconnected_at.get_or_insert_with(Instant::now).elapsed();
+                let exhausted = reattach_exhausted(reattaches, outage);
+                let token = error_resume_token(&e, &resume_shared);
+                if exhausted || token.is_none() {
+                    if let (Some(chat), Some(request)) = (
+                        state.chat.as_str().filter(|s| s.starts_with("c_")),
+                        state.request.as_str().filter(|s| !s.is_empty()),
+                    ) {
+                        if let Some(recovered) = poll_committed_turn(
+                            session, chat, request, &turn.effort, cause, started,
+                            &mut state.last_event, &cancel, &stop_giveup,
+                        ).await? {
+                            e = recovered;
+                            break;
+                        }
+                    }
+                }
+                if exhausted {
+                    tracing::error!(
+                        reattaches,
+                        outage_ms = outage.as_millis(),
+                        cause, "Task reattach budget exhausted; outcome unknown"
+                    );
+                    return Err(BridgeError::TaskIndeterminate(format!(
+                        "Task hit {cause} and could not be reattached after {reattaches} attempts; outcome unknown, do not replay the prompt"
+                    )));
+                }
+                let Some(token) = token else {
+                    tracing::error!(cause, "Task interrupted without a resumeToken; outcome unknown");
+                    return Err(BridgeError::TaskIndeterminate(
+                        format!("Task hit {cause} before a resumeToken was observed; outcome unknown, do not replay the prompt"),
+                    ));
+                };
                 let delay = unavailable_backoff(reattaches);
                 tracing::warn!(
                     attempt = reattaches + 1,
@@ -1792,6 +1814,7 @@ pub async fn run_task_gated(
                     }
                 }
             }
+            disconnected_at = None;
             check_generation(&e)?;
             let g = &e["data"]["generate"];
             if !g.is_object() {
@@ -2903,6 +2926,13 @@ mod tests {
             classify_final_snapshot(g, t, r, "Recovered reply", false, false).unwrap(),
             false
         );
+    }
+
+    #[test]
+    fn reattach_budget_starts_at_disconnect() {
+        assert!(!reattach_exhausted(0, Duration::ZERO));
+        assert!(reattach_exhausted(1, TASK_MAX_UNAVAILABLE_ELAPSED));
+        assert!(reattach_exhausted(TASK_MAX_UNAVAILABLE_REATTACHES, Duration::ZERO));
     }
 
     #[test]
