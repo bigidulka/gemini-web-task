@@ -183,6 +183,10 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
               AND json_extract(t.payload_json, '$.settledAt') IS NULL
               AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
               AND t.thread_id NOT LIKE 'thread:delegated-task:%'
+              AND t.thread_id != 'mcp:c5ac2ec2-f2d6-4ad2-af60-d044347a41b3'
+              AND t.title NOT LIKE '%NZT%'
+              AND NOT EXISTS (SELECT 1 FROM projection_projects p
+                              WHERE p.project_id = t.project_id AND p.title LIKE '%NZT%')
               AND (? IS NULL OR t.thread_id = ?)
             ORDER BY r.completed_at
             """,

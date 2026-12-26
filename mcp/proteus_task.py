@@ -327,13 +327,20 @@ def acquire_shared_page(browser, profile_id: str, reload_page: bool = False):
             for t in browser.pages()
             if (t.get("url") or "").startswith(ORIGIN_URL)
         ]
+        try:
+            if existing:
+                page = browser.attach_page(existing[0]["targetId"])
+                page.send("Page.enable", timeout=8)
+                page.send("Runtime.enable", timeout=8)
+            else:
+                page = browser.new_page()
+        except TimeoutError:
+            (STATE_DIR / f"task-tab-{profile_id}.timeout").touch()
+            raise
         if existing:
-            page = browser.attach_page(existing[0]["targetId"])
-            page.enable()
             if reload_page:
                 navigate_connectors(browser, page)
             return page
-        page = browser.new_page()
         navigate_connectors(browser, page)
         return page
 

@@ -378,7 +378,12 @@ def watch() -> int:
         return 1
 
     _clear_file(HEALTH_FAIL)
-    if task_slot_ready(snapshot) and not route_changed:
+    # /health tracks the route, but a hung renderer can still report ready.
+    markers = [STATE_DIR / f"task-tab-{store.find(r['profile'])['id']}.timeout" for r in routes]
+    ready = task_slot_ready(snapshot) and not route_changed
+    if ready and any(m.exists() for m in markers) and inflight(snapshot):
+        return 0
+    if ready and not any(m.exists() for m in markers):
         clear_unhealthy_alert()
         close_orphan_pages(snapshot, store)
         clear_catalog_failure()
@@ -387,15 +392,18 @@ def watch() -> int:
     # The Task slot is failing: confirm the profile and Dev are actually valid
     # before touching the bridge (a logged-out account must not cause restarts).
     for index in range(len(routes)):
-        if index in verified:
+        if index in verified or (ready and not markers[index].exists()):
             continue
         try:
-            verify_and_rebind(routes, index)
+            if verify_and_rebind(routes, index):
+                route_changed = True
+            _clear_file(markers[index])
             clear_catalog_failure()
         except Exception as exc:
             log(f"catalog verification failed: {exc}")
             record_unhealthy_and_maybe_alert(f"catalog verification failed: {exc}")
-            if inflight(snapshot) != 0:
+            snapshot = health()
+            if snapshot is None or inflight(snapshot) != 0:
                 log("Task slot busy; deferring profile recovery")
                 return 1
             failures = record_catalog_failure()
@@ -422,11 +430,15 @@ def watch() -> int:
             LAST_RELAUNCH.write_text(str(int(time.time())))
             if verify_and_rebind(routes, index):
                 route_changed = True
+            _clear_file(markers[index])
             clear_catalog_failure()
             snapshot = health()
             if snapshot is None:
                 log("bridge health disappeared after profile relaunch")
                 return 1
+    if ready and not route_changed:
+        clear_unhealthy_alert()
+        return 0
     for _ in range(4):
         if inflight(snapshot) != 0:
             log("Task slot not ready; waiting for inflight to drain")
