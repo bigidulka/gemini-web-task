@@ -16,12 +16,37 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Re-read the verified route for this `(account, profile, proxy)` from
+    /// `GEMINI_TASK_PROFILES` if `task-profile-watch.py` has relaunched the
+    /// headless Proteus browser with a new `(pid, started)`. Never changes
+    /// `account`, `profile`, or `proxy` — only refreshes `(pid, started)`.
+    fn current_route(&self) -> Self {
+        let Some(path) = std::env::var_os("GEMINI_TASK_PROFILES") else {
+            return self.clone();
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return self.clone();
+        };
+        let Ok(routes) = serde_json::from_slice::<Vec<Profile>>(&bytes) else {
+            return self.clone();
+        };
+        routes
+            .into_iter()
+            .find(|r| {
+                r.account == self.account
+                    && r.profile == self.profile
+                    && r.proxy == self.proxy
+            })
+            .unwrap_or_else(|| self.clone())
+    }
+
     async fn start(
         &self,
         operation: &str,
         body: Value,
         model: Value,
     ) -> Result<Child, BridgeError> {
+        let route = self.current_route();
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mcp/proteus_task.py");
         let mut process = Command::new(home.join("Projects/proteus-browser/.venv/bin/python"))
@@ -36,7 +61,7 @@ impl Profile {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| BridgeError::Unavailable("Profile worker unavailable".into()))?;
-        let data = json!({"operation":operation,"body":body,"model":model,"route":self});
+        let data = json!({"operation":operation,"body":body,"model":model,"route":route});
         process
             .stdin
             .take()
@@ -287,4 +312,48 @@ fn parse_profile_quota_payload_handles_graphql_and_rejects_unknown_kind() {
     assert_eq!(q.five_hour.as_ref().unwrap().remaining_credits, Some(880));
     assert_eq!(q.weekly.as_ref().unwrap().used_percent, 25.0);
     assert!(parse_profile_quota_payload(&json!({"kind": "other", "body": ""}), 0).is_err());
+}
+
+#[test]
+fn current_route_refreshes_pid_and_started_for_same_account_profile_proxy() {
+    let tmp = std::env::temp_dir().join(format!("task-profiles-test-{}.json", uuid::Uuid::new_v4()));
+    let initial = Profile {
+        account: "acct-hash".into(),
+        profile: "prof-1".into(),
+        proxy: "proxy-1".into(),
+        pid: 100,
+        started: "2026-12-26T10:00:00Z".into(),
+    };
+    let updated = json!([{
+        "account": "acct-hash",
+        "profile": "prof-1",
+        "proxy": "proxy-1",
+        "pid": 200,
+        "started": "2026-12-26T22:15:48Z"
+    }]);
+    std::fs::write(&tmp, updated.to_string()).unwrap();
+    let prev = std::env::var_os("GEMINI_TASK_PROFILES");
+    std::env::set_var("GEMINI_TASK_PROFILES", &tmp);
+    let refreshed = initial.current_route();
+    assert_eq!(refreshed.pid, 200);
+    assert_eq!(refreshed.started, "2026-12-26T22:15:48Z");
+
+    // Different proxy must NOT match (security invariant).
+    let mismatched = json!([{
+        "account": "acct-hash",
+        "profile": "prof-1",
+        "proxy": "proxy-other",
+        "pid": 300,
+        "started": "2026-12-26T23:00:00Z"
+    }]);
+    std::fs::write(&tmp, mismatched.to_string()).unwrap();
+    let kept = initial.current_route();
+    assert_eq!(kept.pid, 100);
+    assert_eq!(kept.proxy, "proxy-1");
+
+    match prev {
+        Some(v) => std::env::set_var("GEMINI_TASK_PROFILES", v),
+        None => std::env::remove_var("GEMINI_TASK_PROFILES"),
+    }
+    let _ = std::fs::remove_file(&tmp);
 }

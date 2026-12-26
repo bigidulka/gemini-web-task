@@ -33,6 +33,7 @@ HEALTH_FAIL = STATE_DIR / "task-profile-watch.health-fail"
 PROBE_FAIL = STATE_DIR / "task-profile-watch.probe-fail"
 LAST_BRIDGE_RESTART = STATE_DIR / "task-profile-watch.last-restart"
 LAST_PROBE_RESTART = STATE_DIR / "task-profile-watch.last-probe-restart"
+ROUTE_RELOAD_PENDING = STATE_DIR / "task-profile-watch.route-reload-pending"
 UNHEALTHY_SINCE = STATE_DIR / "task-profile-watch.unhealthy-since"
 ALERT_STATE = STATE_DIR / "task-profile-watch.alert.json"
 LAST_ALERT = STATE_DIR / "task-profile-watch.last-alert"
@@ -264,6 +265,7 @@ def verify_and_rebind(routes: list[dict], index: int) -> bool:
     if changed:
         routes[index] = candidate
         save_routes(routes)
+        ROUTE_RELOAD_PENDING.write_text(str(int(time.time())))
         log(f"verified {meta['name']} account and Dev; route updated")
     return changed
 
@@ -378,6 +380,8 @@ def watch() -> int:
         return 1
 
     _clear_file(HEALTH_FAIL)
+    if ROUTE_RELOAD_PENDING.exists():
+        route_changed = True
     # /health tracks the route, but a hung renderer can still report ready.
     markers = [STATE_DIR / f"task-tab-{store.find(r['profile'])['id']}.timeout" for r in routes]
     ready = task_slot_ready(snapshot) and not route_changed
@@ -458,6 +462,7 @@ def watch() -> int:
         record_unhealthy_and_maybe_alert("Task slot ready=false or needs_reauth=true (restart throttled)")
         return 0
     LAST_BRIDGE_RESTART.write_text(str(int(now)))
+    _clear_file(ROUTE_RELOAD_PENDING)
     log("restarting bridge to apply verified Task profile")
     subprocess.run(["systemctl", "--user", "restart", BRIDGE_UNIT], check=False, timeout=30)
     for _ in range(40):
