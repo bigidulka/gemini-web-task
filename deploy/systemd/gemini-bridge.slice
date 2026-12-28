@@ -1,0 +1,8 @@
+[Unit]
+Description=Isolated resource ceiling for Gemini Task Bridge stack (bridge, probe, watch, headless Proteus)
+
+[Slice]
+CPUQuota=200%
+MemoryHigh=3G
+MemoryMax=4G
+IOWeight=100
