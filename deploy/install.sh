@@ -7,6 +7,9 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 BIN_DIR="$HOME/.local/bin"
 
 mkdir -p "$UNIT_DIR" "$BIN_DIR"
+install -Dm644 "$REPO/deploy/systemd/gemini-bridge.slice" "$UNIT_DIR/gemini-bridge.slice"
+watch_conf=gemini-task-profile-watch.service.d/70-browser-memory.conf
+install -Dm644 "$REPO/deploy/systemd/$watch_conf" "$UNIT_DIR/$watch_conf"
 for unit in gemini-unified-bridge.service gemini-task-probe.service \
             gemini-task-profile-watch.service; do
   rm -f "$UNIT_DIR/$unit"

@@ -3,6 +3,6 @@ Description=Isolated resource ceiling for Gemini Task Bridge stack (bridge, prob
 
 [Slice]
 CPUQuota=200%
-MemoryHigh=3G
-MemoryMax=4G
+MemoryHigh=5632M
+MemoryMax=6656M
 IOWeight=100
