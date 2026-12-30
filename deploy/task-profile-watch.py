@@ -311,12 +311,15 @@ def close_orphan_pages(snapshot: dict | None, store) -> None:
 
 def watch() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE_DIR / "task-profile-watch.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return 0
+    with (STATE_DIR / "task-profile-watch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return watch_once()
 
+
+def watch_once() -> int:
     if not CONFIG.exists():
         return 0
     routes = json.loads(CONFIG.read_text())
