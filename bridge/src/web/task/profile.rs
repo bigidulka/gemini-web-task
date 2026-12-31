@@ -5,6 +5,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio_util::io::SyncIoBridge;
 
+/// Exit code emitted by `mcp/proteus_task.py` for `PreflightNetworkError`
+/// (network failure strictly before the Task POST is sent — 100% safe to retry).
+/// Distinct from `AuthError` (42), `CatalogError` (43), `RouteError` (45), and
+/// mid-stream `WorkerError` (1).
+pub(crate) const PREFLIGHT_NETWORK_EXIT_CODE: i32 = 44;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -112,6 +118,10 @@ impl Profile {
             let code = output.status.code().unwrap_or(-1);
             return Err(if code == 42 {
                 BridgeError::Auth("Profile quota auth error".into())
+            } else if code == PREFLIGHT_NETWORK_EXIT_CODE {
+                BridgeError::Unavailable(format!(
+                    "Profile quota preflight network error (worker exit {code})"
+                ))
             } else {
                 BridgeError::Upstream(format!("Profile quota worker exit {code}"))
             });
@@ -239,27 +249,50 @@ impl Session {
         let unknown = || {
             BridgeError::TaskIndeterminate("Profile Task disconnected. Check the original conversation before continuing. Do not replay.".into())
         };
-        let (result, state) = tokio::task::spawn_blocking(move || {
-            let result = super::super::transport::task_result(std::io::BufReader::new(read), &mut |g| {
-                observe(&mut state, g)
-            });
-            (result, state)
+        let (result, state, observed) = tokio::task::spawn_blocking(move || {
+            let mut observed = false;
+            let result = super::super::transport::task_result(
+                std::io::BufReader::new(read),
+                &mut |g| {
+                    observed = true;
+                    observe(&mut state, g)
+                },
+            );
+            (result, state, observed)
         })
         .await
         .map_err(|_| unknown())?;
-        // A truncated JSON array may already have yielded a validated resume
-        // token. Keep that state, never a partial answer or the original prompt.
-        match result {
-            Ok((n, event)) => match child.wait().await {
-                Ok(status) if status.success() => return Ok((n, event, state)),
-                Ok(status) => tracing::warn!(%status, "Profile Task worker exited without success"),
-                Err(error) => tracing::warn!(%error, "Profile Task worker wait failed"),
-            },
-            Err(error) => tracing::warn!(%error, "Profile Task stream read failed"),
-        }
-        tracing::warn!("Profile Task stream interrupted");
-        Ok((0, Value::Null, state))
+        let exit_code = match child.wait().await {
+            Ok(status) => status.code(),
+            Err(error) => {
+                tracing::warn!(%error, "Profile Task worker wait failed");
+                None
+            }
+        };
+        classify_task_fold_outcome(result, exit_code, observed, state)
     }
+}
+
+pub(crate) fn classify_task_fold_outcome<T>(
+    result: Result<(usize, Value), BridgeError>,
+    exit_code: Option<i32>,
+    observed: bool,
+    state: T,
+) -> Result<(usize, Value, T), BridgeError> {
+    // A truncated JSON array may already have yielded a validated resume
+    // token. Keep that state, never a partial answer or the original prompt.
+    match result {
+        Ok((n, event)) if exit_code == Some(0) => return Ok((n, event, state)),
+        Ok(_) => tracing::warn!(?exit_code, "Profile Task worker exited without success"),
+        Err(error) => tracing::warn!(%error, ?exit_code, "Profile Task stream read failed"),
+    }
+    if exit_code == Some(PREFLIGHT_NETWORK_EXIT_CODE) && !observed {
+        return Err(BridgeError::Unavailable(
+            "Task preflight network error before dispatch; safe to retry".into(),
+        ));
+    }
+    tracing::warn!(?exit_code, observed, "Profile Task stream interrupted");
+    Ok((0, Value::Null, state))
 }
 
 /// Operator-only preflight before authorizing Dev. A single benign Task, no tools.
@@ -356,4 +389,46 @@ fn current_route_refreshes_pid_and_started_for_same_account_profile_proxy() {
         None => std::env::remove_var("GEMINI_TASK_PROFILES"),
     }
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn classify_task_fold_outcome_maps_preflight_exit_44_to_retryable_unavailable() {
+    let err = classify_task_fold_outcome(
+        Err(BridgeError::Upstream("Task response shape or interrupted read".into())),
+        Some(PREFLIGHT_NETWORK_EXIT_CODE),
+        false,
+        (),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, BridgeError::Unavailable(_)),
+        "expected retryable BridgeError::Unavailable, got {err:?}"
+    );
+}
+
+#[test]
+fn classify_task_fold_outcome_keeps_exit_1_fail_closed_for_task_indeterminate() {
+    let (n, event, ()) = classify_task_fold_outcome(
+        Err(BridgeError::Upstream("Task response shape or interrupted read".into())),
+        Some(1),
+        false,
+        (),
+    )
+    .expect("exit 1 without resumeToken must return Value::Null so task.rs fails closed");
+    assert_eq!(n, 0);
+    assert!(event.is_null());
+    assert!(super::needs_reattach(&event));
+}
+
+#[test]
+fn classify_task_fold_outcome_keeps_exit_44_after_observed_event_fail_closed() {
+    let (n, event, ()) = classify_task_fold_outcome(
+        Err(BridgeError::Upstream("Task response shape or interrupted read".into())),
+        Some(PREFLIGHT_NETWORK_EXIT_CODE),
+        true,
+        (),
+    )
+    .expect("exit 44 after an observed event must stay fail-closed");
+    assert_eq!(n, 0);
+    assert!(event.is_null());
 }

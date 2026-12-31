@@ -78,7 +78,9 @@ CATALOG_JS = r"""async expected => {
                         if (servers) return {servers};
                     }
                 }
-            } catch {}
+            } catch (e) {
+                return {err: `network:${String(e&&e.message||e)}`};
+            }
             return {err: "catalog"};
         }
         await new Promise(r => setTimeout(r, 200));
@@ -291,7 +293,7 @@ class WorkerError(RuntimeError):
 
 
 class PreflightNetworkError(WorkerError):
-    pass
+    code = 44
 
 
 class AuthError(WorkerError):
@@ -368,16 +370,28 @@ def eval_with_retry(page, fn_src: str, arg, await_promise: bool = True, timeout:
             raise
 
 
+PREFLIGHT_BACKOFF_STREAM = (5, 15, 30, 45, 60, None)
+PREFLIGHT_BACKOFF_SHORT = (2, 5, None)
+
+
 def main():
     request = json.load(sys.stdin)
     # Back off in the worker so cancellation also stops pending retries.
-    for delay in (5, 15, 30, 45, 60, None):
+    delays = (
+        PREFLIGHT_BACKOFF_SHORT
+        if request.get("operation") in ("quota", "catalog")
+        else PREFLIGHT_BACKOFF_STREAM
+    )
+    for delay in delays:
         try:
             return run_request(request)
-        except PreflightNetworkError:
+        except PreflightNetworkError as exc:
             if delay is None:
                 raise
-            print(f"Task XSRF network failure before POST; retry in {delay}s", file=sys.stderr)
+            print(
+                f"Preflight network failure ({STAGE}: {sanitize(str(exc))}); retry in {delay}s",
+                file=sys.stderr,
+            )
             time.sleep(delay)
 
 
@@ -442,6 +456,8 @@ def run_request(request):
                 if isinstance(err, str) and err.startswith("auth"):
                     STAGE = "identity"
                     raise AuthError("Sign in to the assigned account")
+                if isinstance(err, str) and err.startswith("network:"):
+                    raise PreflightNetworkError(f"Quota fetch failed ({err})")
                 raise WorkerError(f"Quota fetch failed ({err})")
             print(json.dumps({"kind": res.get("kind"), "body": res.get("body", "")}))
             return
@@ -450,9 +466,12 @@ def run_request(request):
             STAGE = "catalog"
             res = eval_with_retry(page, CATALOG_JS, route["account"], timeout=25.0)
             if not isinstance(res, dict) or not isinstance(res.get("servers"), list):
-                if isinstance(res, dict) and res.get("err") == "auth":
+                err = res.get("err") if isinstance(res, dict) else None
+                if err == "auth":
                     STAGE = "identity"
                     raise AuthError("Sign in to the assigned account")
+                if isinstance(err, str) and err.startswith("network:"):
+                    raise PreflightNetworkError(f"Catalog fetch failed ({err})")
                 raise CatalogError("No catalog")
             print(json.dumps(res["servers"]))
             return
