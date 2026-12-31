@@ -334,7 +334,9 @@ def acquire_shared_page(browser, profile_id: str, reload_page: bool = False):
         try:
             if existing:
                 page = browser.attach_page(existing[0]["targetId"])
-                page.send("Page.enable", timeout=8)
+                # Only navigation waits for Page.domContentEventFired.
+                if reload_page:
+                    page.send("Page.enable", timeout=8)
                 page.send("Runtime.enable", timeout=8)
             else:
                 page = browser.new_page()
