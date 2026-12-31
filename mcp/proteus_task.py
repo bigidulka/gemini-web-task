@@ -290,6 +290,10 @@ class WorkerError(RuntimeError):
     code = 1
 
 
+class PreflightNetworkError(WorkerError):
+    pass
+
+
 class AuthError(WorkerError):
     code = 42
 
@@ -363,8 +367,20 @@ def eval_with_retry(page, fn_src: str, arg, await_promise: bool = True, timeout:
 
 
 def main():
-    global STAGE
     request = json.load(sys.stdin)
+    # Back off in the worker so cancellation also stops pending retries.
+    for delay in (5, 15, 30, 45, 60, None):
+        try:
+            return run_request(request)
+        except PreflightNetworkError:
+            if delay is None:
+                raise
+            print(f"Task XSRF network failure before POST; retry in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+
+
+def run_request(request):
+    global STAGE
     op = request.get("operation")
     STAGE = "route"
     route = request["route"]
@@ -473,6 +489,7 @@ def main():
         eval_with_retry(page, RUN_STREAM_JS, payload, await_promise=False, timeout=20.0)
         STAGE = "stream"
         last_event = time.monotonic()
+        received_data = False
         try:
             while True:
                 try:
@@ -489,6 +506,7 @@ def main():
                 msg = json.loads(raw)
                 value = msg.get("value") or ""
                 if value:
+                    received_data = True
                     sys.stdout.write(value)
                     sys.stdout.flush()
                 if msg.get("done"):
@@ -497,6 +515,8 @@ def main():
                         STAGE = msg.get("stage") or STAGE
                         if err == "auth":
                             raise AuthError("Sign in to the assigned account")
+                        if not received_data and STAGE == "start" and err == "xsrf:network":
+                            raise PreflightNetworkError("XSRF network failure before POST")
                         if STAGE == "start":
                             raise WorkerError(f"Task start rejected ({err})")
                         raise WorkerError(err)
