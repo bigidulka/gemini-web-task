@@ -171,7 +171,12 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
                        SELECT 1 FROM orchestration_v2_projection_turn_items i
                        WHERE i.run_id = r.run_id AND i.type = 'error'
                          AND json_extract(i.payload_json, '$.failure.message') LIKE '%outcome unknown%'
-                   ) AS uncertain
+                   ) AS uncertain,
+                   EXISTS (
+                       SELECT 1 FROM orchestration_v2_projection_turn_items i
+                       WHERE i.run_id = r.run_id AND i.type = 'error'
+                         AND json_extract(i.payload_json, '$.failure.message') LIKE '%blind replay of the same prompt is blocked%'
+                   ) AS replay_blocked
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
               AND r.ordinal = (
@@ -280,6 +285,12 @@ def main() -> int:
                     "если предыдущая работа остановлена и следующий шаг точно не выполнен. "
                     "Иначе сообщи, что удалось установить, без новых действий."
                 )
+                if item["replay_blocked"]:
+                    prompt = (
+                        f"После сбоя хода №{item['ordinal']} проверь только чтением историю и "
+                        "фактические результаты исходной задачи. Не повторяй запросы или действия. "
+                        "Сообщи, что завершено и что осталось неподтверждённым."
+                    )
             ok, detail = send_t3_message(tid, prompt)
             if ok:
                 state.setdefault("restarted_runs", {})[run_key] = now_ts

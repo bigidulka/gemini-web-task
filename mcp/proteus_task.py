@@ -413,6 +413,16 @@ def run_request(request):
         raise RouteError("Profile must be revalidated")
     if op not in ("catalog", "quota", "pollTurn", "executeSubscription", "executeQuery"):
         raise ValueError
+    # Let the shared connection recover before starting more work. Existing
+    # streams and resume/poll requests must not wait behind new turns.
+    outage = STATE_DIR / f"task-tab-{meta['id']}.network"
+    if op == "executeSubscription" and not request["body"]["variables"]["input"].get("resumeToken"):
+        try:
+            remaining = outage.stat().st_mtime + 30 - time.time()
+        except FileNotFoundError:
+            remaining = 0
+        if remaining > 0:
+            time.sleep(min(remaining, 30) + secrets.randbelow(5))
     with closing(live_browser(meta)) as browser:
         STAGE = "page"
         if op == "pollTurn":
@@ -538,6 +548,8 @@ def run_request(request):
                             raise AuthError("Sign in to the assigned account")
                         if not received_data and STAGE == "start" and err == "xsrf:network":
                             raise PreflightNetworkError("XSRF network failure before POST")
+                        if err == "graphql:network" or err.startswith("Task stream error: network"):
+                            outage.touch()  # Never replay a POST with an unknown outcome.
                         if STAGE == "start":
                             raise WorkerError(f"Task start rejected ({err})")
                         raise WorkerError(err)

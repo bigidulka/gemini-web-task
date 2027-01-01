@@ -97,3 +97,18 @@ def test_main_retries_quota_preflight_network_error_with_short_backoff(monkeypat
     assert exc_info.value.code == 44
     assert sleeps == [2, 5]
     assert len(calls) == 3
+
+
+def test_recent_stream_outage_delays_only_new_turns(monkeypatch):
+    _patch_runtime(monkeypatch, {})
+    sleeps = []
+    monkeypatch.setattr(proteus_task.time, "sleep", sleeps.append)
+    monkeypatch.setattr(proteus_task.time, "time", lambda: 110)
+    monkeypatch.setattr(proteus_task, "live_browser", mock.Mock(side_effect=ConnectionError))
+    with mock.patch.object(Path, "stat", return_value=types.SimpleNamespace(st_mtime=100)):
+        for fields in ({"resumeToken": "resume"}, {"request": {}}):
+            with pytest.raises(ConnectionError):
+                proteus_task.run_request({"operation": "executeSubscription", "route": ROUTE,
+                                          "body": {"variables": {"input": fields}}})
+            assert len(sleeps) == int("request" in fields)
+    assert 20 <= sleeps[0] <= 24
