@@ -97,6 +97,21 @@ def test_scan_t3_failed_threads_excludes_protected_projects_and_threads(tmp_path
             "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'failed', ?)",
             (f"run-{idx}", tid, f"2027-01-02T10:00:{idx:02d}Z"),
         )
+    # Subagent with real statev2.sqlite lineage shape (and non-delegated-task thread_id) MUST be excluded
+    subagent_payload = json.dumps(
+        {
+            "modelSelection": {"model": "gemini-bridge/gemini-task-neon"},
+            "lineage": {"parentThreadId": "t-eligible", "relationshipToParent": "subagent"},
+        }
+    )
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, NULL, NULL)",
+        ("thread:subagent:5ce06321b86c6a65", "proj-safe", "Subagent worker", subagent_payload),
+    )
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'failed', ?)",
+        ("run-subagent", "thread:subagent:5ce06321b86c6a65", "2027-01-02T10:01:00Z"),
+    )
     conn.commit()
     conn.close()
 
@@ -105,4 +120,5 @@ def test_scan_t3_failed_threads_excludes_protected_projects_and_threads(tmp_path
     assert [row["thread_id"] for row in result] == ["t-eligible"]
     assert mod.scan_t3_failed_threads("t-artex") == []
     assert mod.scan_t3_failed_threads("t-bybit-title") == []
+    assert mod.scan_t3_failed_threads("thread:subagent:5ce06321b86c6a65") == []
     assert [row["thread_id"] for row in mod.scan_t3_failed_threads("t-eligible")] == ["t-eligible"]

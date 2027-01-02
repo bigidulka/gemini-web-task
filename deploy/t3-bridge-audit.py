@@ -231,7 +231,8 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
             WHERE r.status = 'failed'
               AND t.archived_at IS NULL AND t.deleted_at IS NULL
               AND json_extract(t.payload_json, '$.settledAt') IS NULL
-              AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
+              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+              AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
               AND t.thread_id NOT LIKE 'thread:delegated-task:%'
               AND (? IS NULL OR t.thread_id = ?)
             ORDER BY r.completed_at
