@@ -60,10 +60,22 @@ def test_scan_t3_failed_threads_excludes_protected_projects_and_threads(tmp_path
         ("mcp:ee712605-440c-47f7-9df4-dd40d62c41f8", "supply-router"),
         ("proj-safe", "Research Lab"),
         ("proj-nzt", "NZT Personal"),
+        ("proj-consolidated-other", "Shared Workspace"),
     ]
     conn.executemany("INSERT INTO projection_projects VALUES (?, ?)", projects)
 
     payload = json.dumps({"modelSelection": {"model": "gemini-bridge/gemini-task-neon"}})
+    pinned_thread_ids = (
+        "mcp:launch:18d7eb52846982423201998a036b0565d6bf2668865791ce606c4d5b980cb894",
+        "mcp:launch:c36a65c9a68f7e03f90c5fd36190c3cfafbfa2a1050b07d8b2028a1c9679418e",
+        "c227f3a4-4cfc-4847-82e2-8b342127776b",
+        "mcp:launch:78958a693e9a747bd16c1fb92b167cfdf6359d32beb28989d929fc696594e05b",
+        "mcp:41f14a47-e99b-4323-b0d6-7e3f92b06edb",
+        "mcp:launch:dae49e0052e2b3fd5cbbf6cbd1e8583a6e4daaf6de61b65b6ba0e8c4182cef2e",
+        "mcp:launch:1a0b03f61b5adf9f9d8ff60f873b4c876b628a1e66b0cfa476aff0437383fd99",
+        "mcp:launch:b26c1647b56d5fc448e12d98481361bf9cb4d7db767acb832a393ff572dc0736",
+        "mcp:launch:16a3abff240b5deceabaf8f42bae2a28002fe50d887b13414a72e573efdd3185",
+    )
     threads = [
         # Excluded by project_id (including arbitrary titles like ARTEX & Strix / Pentest-Skill & Hygiene)
         ("t-artex", "mcp:8270a11a-a997-4cfd-9161-4c19caf16dab", "ARTEX & Strix · Стенд"),
@@ -73,10 +85,11 @@ def test_scan_t3_failed_threads_excludes_protected_projects_and_threads(tmp_path
         ("t-dexbot", "mcp:c135e0c0-f6a1-4509-aaf8-6305aa2d4baf", "dex-bot · @txvodex_bot"),
         ("t-hft", "mcp:8d6207dc-ff72-469d-8372-505daa4c1d65", "★ Оркестратор · HFT Lab"),
         ("t-supply", "mcp:ee712605-440c-47f7-9df4-dd40d62c41f8", "FunPay · supply-router (freeze)"),
-        # Excluded by explicit thread_id even with unrelated title/project
+        # Excluded by explicit thread_id even with unrelated title/project (survives project_id consolidation)
         ("mcp:c5ac2ec2-f2d6-4ad2-af60-d044347a41b3", "proj-safe", "Renamed RO thread"),
         ("mcp:launch:53f10f594d8a923412ebcad0b6e3b0a72560de31cec08043a157b38d57c231d5", "proj-safe", "Renamed personal"),
         ("4cf8a38a-47d6-41d6-91b7-821c4cca804e", "proj-safe", "Renamed dispute"),
+        *((tid, "proj-consolidated-other", "Moved thread") for tid in pinned_thread_ids),
         # Excluded by title / project_title patterns (case-insensitive, including Cyrillic)
         ("t-fin-title", "proj-safe", "Личные финансы и карты"),
         ("t-bybit-title", "proj-safe", "Neon и возврат трат Bybit"),
@@ -121,4 +134,5 @@ def test_scan_t3_failed_threads_excludes_protected_projects_and_threads(tmp_path
     assert mod.scan_t3_failed_threads("t-artex") == []
     assert mod.scan_t3_failed_threads("t-bybit-title") == []
     assert mod.scan_t3_failed_threads("thread:subagent:5ce06321b86c6a65") == []
+    assert all(mod.scan_t3_failed_threads(tid) == [] for tid in pinned_thread_ids)
     assert [row["thread_id"] for row in mod.scan_t3_failed_threads("t-eligible")] == ["t-eligible"]

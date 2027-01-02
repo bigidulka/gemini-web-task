@@ -40,6 +40,15 @@ EXCLUDED_THREAD_IDS = frozenset({
     "mcp:c5ac2ec2-f2d6-4ad2-af60-d044347a41b3",                                  # Гипервизор (RO)
     "mcp:launch:53f10f594d8a923412ebcad0b6e3b0a72560de31cec08043a157b38d57c231d5",  # Финансы · Личный финансовый агент
     "4cf8a38a-47d6-41d6-91b7-821c4cca804e",                                      # Финансы · Диспуты Bybit / Anthropic (Neon)
+    "mcp:launch:18d7eb52846982423201998a036b0565d6bf2668865791ce606c4d5b980cb894",  # Payments & Treasury
+    "mcp:launch:c36a65c9a68f7e03f90c5fd36190c3cfafbfa2a1050b07d8b2028a1c9679418e",  # surebet
+    "c227f3a4-4cfc-4847-82e2-8b342127776b",                                      # dex-bot
+    "mcp:launch:78958a693e9a747bd16c1fb92b167cfdf6359d32beb28989d929fc696594e05b",  # HFT Lab
+    "mcp:41f14a47-e99b-4323-b0d6-7e3f92b06edb",                                  # FunPay supply-router
+    "mcp:launch:dae49e0052e2b3fd5cbbf6cbd1e8583a6e4daaf6de61b65b6ba0e8c4182cef2e",  # BI.ZONE
+    "mcp:launch:1a0b03f61b5adf9f9d8ff60f873b4c876b628a1e66b0cfa476aff0437383fd99",  # ARTEX & Strix
+    "mcp:launch:b26c1647b56d5fc448e12d98481361bf9cb4d7db767acb832a393ff572dc0736",  # Pentest-Skill
+    "mcp:launch:16a3abff240b5deceabaf8f42bae2a28002fe50d887b13414a72e573efdd3185",  # NZT
 })
 EXCLUDED_TITLE_SUBSTRINGS = (
     "nzt",
