@@ -27,6 +27,49 @@ SERVICES = (
     "gemini-task-profile-watch.service",
 )
 
+# Safety boundary: never auto-resume BI.ZONE/Standoff, financial/trading, NZT, or RO Hypervisor chats.
+EXCLUDED_PROJECT_IDS = frozenset({
+    "mcp:8270a11a-a997-4cfd-9161-4c19caf16dab",  # BI.ZONE / Standoff
+    "ed71f80e-33fe-4e69-b022-926c79632295",      # surebet
+    "mcp:8fdd039f-1c71-40c3-a2a2-fc26ef7b8aac",  # Payments & Treasury
+    "mcp:c135e0c0-f6a1-4509-aaf8-6305aa2d4baf",  # dex-bot
+    "mcp:8d6207dc-ff72-469d-8372-505daa4c1d65",  # HFT Lab
+    "mcp:ee712605-440c-47f7-9df4-dd40d62c41f8",  # supply-router
+})
+EXCLUDED_THREAD_IDS = frozenset({
+    "mcp:c5ac2ec2-f2d6-4ad2-af60-d044347a41b3",                                  # Гипервизор (RO)
+    "mcp:launch:53f10f594d8a923412ebcad0b6e3b0a72560de31cec08043a157b38d57c231d5",  # Финансы · Личный финансовый агент
+    "4cf8a38a-47d6-41d6-91b7-821c4cca804e",                                      # Финансы · Диспуты Bybit / Anthropic (Neon)
+})
+EXCLUDED_TITLE_SUBSTRINGS = (
+    "nzt",
+    "гипервизор",
+    "bi.zone",
+    "standoff",
+    "финанс",
+    "bybit",
+    "funpay",
+    "payments & treasury",
+    "dex-bot",
+    "surebet",
+    "hft lab",
+    "supply-router",
+)
+
+
+def _is_excluded_thread(
+    thread_id: str,
+    title: str | None,
+    project_id: str | None,
+    project_title: str | None,
+) -> bool:
+    if thread_id in EXCLUDED_THREAD_IDS:
+        return True
+    if project_id and project_id in EXCLUDED_PROJECT_IDS:
+        return True
+    blob = f"{title or ''}\n{project_title or ''}".casefold()
+    return any(pattern in blob for pattern in EXCLUDED_TITLE_SUBSTRINGS)
+
 
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
@@ -165,7 +208,8 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT t.thread_id, t.title, r.run_id, r.ordinal,
+            SELECT t.thread_id, t.title, t.project_id, p.title AS project_title,
+                   r.run_id, r.ordinal,
                    json_extract(t.payload_json, '$.modelSelection.model') AS model,
                    EXISTS (
                        SELECT 1 FROM orchestration_v2_projection_turn_items i
@@ -183,21 +227,31 @@ def scan_t3_failed_threads(thread_id: str | None = None) -> list[dict]:
                 SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2
                 WHERE r2.thread_id = t.thread_id
               )
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
             WHERE r.status = 'failed'
               AND t.archived_at IS NULL AND t.deleted_at IS NULL
               AND json_extract(t.payload_json, '$.settledAt') IS NULL
               AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
               AND t.thread_id NOT LIKE 'thread:delegated-task:%'
-              AND t.thread_id != 'mcp:c5ac2ec2-f2d6-4ad2-af60-d044347a41b3'
-              AND t.title NOT LIKE '%NZT%'
-              AND NOT EXISTS (SELECT 1 FROM projection_projects p
-                              WHERE p.project_id = t.project_id AND p.title LIKE '%NZT%')
               AND (? IS NULL OR t.thread_id = ?)
             ORDER BY r.completed_at
             """,
             (thread_id, thread_id),
         )
-        return [dict(row) for row in rows]
+        out: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            if _is_excluded_thread(
+                item["thread_id"],
+                item.get("title"),
+                item.get("project_id"),
+                item.get("project_title"),
+            ):
+                continue
+            item.pop("project_id", None)
+            item.pop("project_title", None)
+            out.append(item)
+        return out
     finally:
         conn.close()
 
