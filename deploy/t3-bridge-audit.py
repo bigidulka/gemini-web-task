@@ -49,6 +49,7 @@ EXCLUDED_THREAD_IDS = frozenset({
     "mcp:launch:1a0b03f61b5adf9f9d8ff60f873b4c876b628a1e66b0cfa476aff0437383fd99",  # ARTEX & Strix
     "mcp:launch:b26c1647b56d5fc448e12d98481361bf9cb4d7db767acb832a393ff572dc0736",  # Pentest-Skill
     "mcp:launch:16a3abff240b5deceabaf8f42bae2a28002fe50d887b13414a72e573efdd3185",  # NZT
+    "mcp:launch:f137e4062591025ce8ee1757d90f57c935b44ba4671798cd6b8d829b3142056d",  # pred-edge-radar
 })
 EXCLUDED_TITLE_SUBSTRINGS = (
     "nzt",
